@@ -159,6 +159,7 @@ private:
                          const state &R__ prev_state) const;
     
     double reconstruct_one(state *s) const;
+    void reconstruct_stereo(state *s, float &outL, float &outR) const;
 
     BQResampler &operator=(const BQResampler &); // not provided
 };

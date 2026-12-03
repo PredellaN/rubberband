@@ -189,6 +189,19 @@ BQResampler::resampleInterleaved(float *const out,
         while (i < incount_samples && m_s->fill < bufsize) {
             m_s->buffer[m_s->fill++] = in[i++];
         }
+        // Stereo fast path: reconstruct L and R together from the same filter phase
+        if (m_channels == 2 && m_s->current_channel == 0 && o + 1 < outspace_samples) {
+            if (m_s->fill == bufsize ||
+                (final && m_s->fill > m_s->centre) ||
+                (final && m_s->fill == m_s->centre &&
+                 m_s->current_phase != m_s->initial_phase)) {
+                reconstruct_stereo(m_s, out[o], out[o + 1]);
+                o += 2;
+                continue;
+            } else {
+                break;
+            }
+        }
         if (m_s->fill == bufsize) {
             out[o++] = reconstruct_one(m_s);
         } else if (final && m_s->fill > m_s->centre) {
@@ -419,22 +432,39 @@ BQResampler::phase_data_for(vector<BQResampler::phase_rec> &target_phase_data,
         target_phase_data.push_back(phase);
     }
 
-    if (m_dynamism == RatioMostlyFixed) {
-        if (!filter) {
-#ifndef NO_EXCEPTIONS
-            throw std::logic_error("filter required at phase_data_for in RatioMostlyFixed mode");
-#else        
-            abort();
-#endif
-        }
-        target_phase_sorted_filter.clear();
-        target_phase_sorted_filter.reserve(filter_length);
+    target_phase_sorted_filter.clear();
+    target_phase_sorted_filter.reserve(filter_length);
+
+    if (filter) {
         for (int p = initial_phase; ; ) {
             phase_rec &phase = target_phase_data[p];
             phase.start_index = target_phase_sorted_filter.size();
             for (int i = 0; i < phase.length; ++i) {
                 target_phase_sorted_filter.push_back
                     ((*filter)[i * input_spacing + p]);
+            }
+            p = phase.next_phase;
+            if (p == initial_phase) {
+                break;
+            }
+        }
+    } else {
+        // Precompute phase-sorted filter table via linear interpolation of m_prototype
+        // so variable-ratio mode avoids per-sample floor() and interpolation at runtime
+        const double m = double(m_proto_length - 1) / double(filter_length - 1);
+        for (int p = initial_phase; ; ) {
+            phase_rec &phase = target_phase_data[p];
+            phase.start_index = target_phase_sorted_filter.size();
+            for (int i = 0; i < phase.length; ++i) {
+                int filter_index = i * input_spacing + p;
+                double proto_index = m * filter_index;
+                int iix = static_cast<int>(proto_index);
+                double remainder = proto_index - iix;
+                double filter_value = m_prototype[iix] * (1.0 - remainder);
+                if (iix + 1 < m_proto_length) {
+                    filter_value += m_prototype[iix + 1] * remainder;
+                }
+                target_phase_sorted_filter.push_back(float(filter_value));
             }
             p = phase.next_phase;
             if (p == initial_phase) {
@@ -579,6 +609,45 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
     }
 }
 
+void
+BQResampler::reconstruct_stereo(state *s, float &outL, float &outR) const
+{
+    const phase_rec &pr = s->phase_info[s->current_phase];
+    const int phase_length = pr.length;
+    const int dot_length =
+        min(phase_length,
+            (int(s->buffer.size()) - s->left) / 2);
+
+    const float *const BQ_R__ flt = s->phase_sorted_filter.data() + pr.start_index;
+    const float *const BQ_R__ buf = s->buffer.data() + s->left;
+
+    // Accumulate L and R in one pass over the filter coefficients (interleaved stride 2)
+    float sumL = 0.0f;
+    float sumR = 0.0f;
+#ifdef __GNUC__
+    #pragma GCC ivdep
+#endif
+    for (int i = 0; i < dot_length; ++i) {
+        const float f = flt[i];
+        sumL += f * buf[i * 2];
+        sumR += f * buf[i * 2 + 1];
+    }
+
+    if (pr.drop > 0) {
+        const int drop = pr.drop * 2;
+        const int rem = int(s->buffer.size()) - drop;
+        v_move(s->buffer.data(), s->buffer.data() + drop, rem);
+        v_zero(s->buffer.data() + rem, drop);
+        s->fill -= drop;
+    }
+
+    s->current_phase = pr.next_phase;
+
+    const float scale = float(s->parameters.scale);
+    outL = sumL * scale;
+    outR = sumR * scale;
+}
+
 double
 BQResampler::reconstruct_one(state *s) const
 {
@@ -590,32 +659,17 @@ BQResampler::reconstruct_one(state *s) const
         min(phase_length,
             (int(s->buffer.size()) - s->left) / m_channels);
 
-    if (m_dynamism == RatioMostlyFixed) {
-        int phase_start = pr.start_index;
-        if (m_channels == 1) {
-            result = v_multiply_and_sum
-                (s->phase_sorted_filter.data() + phase_start,
-                 s->buffer.data() + s->left,
-                 dot_length);
-        } else {
-            for (int i = 0; i < dot_length; ++i) {
-                result +=
-                    s->phase_sorted_filter[phase_start + i] *
-                    s->buffer[s->left + i * m_channels + s->current_channel];
-            }
-        }
+    int phase_start = pr.start_index;
+    if (m_channels == 1) {
+        result = v_multiply_and_sum
+            (s->phase_sorted_filter.data() + phase_start,
+             s->buffer.data() + s->left,
+             dot_length);
     } else {
-        double m = double(m_proto_length - 1) / double(s->filter_length - 1);
+        const float *const BQ_R__ flt = s->phase_sorted_filter.data() + phase_start;
+        const float *const BQ_R__ buf = s->buffer.data() + s->left + s->current_channel;
         for (int i = 0; i < dot_length; ++i) {
-            double sample =
-                s->buffer[s->left + i * m_channels + s->current_channel];
-            int filter_index = i * s->parameters.numerator + s->current_phase;
-            double proto_index = m * filter_index;
-            int iix = int(floor(proto_index));
-            double remainder = proto_index - iix;
-            double filter_value = m_prototype[iix] * (1.0 - remainder);
-            filter_value += m_prototype[iix+1] * remainder;
-            result += filter_value * sample;
+            result += flt[i] * buf[i * m_channels];
         }
     }
 
