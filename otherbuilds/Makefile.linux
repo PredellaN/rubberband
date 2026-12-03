@@ -2,7 +2,7 @@
 CXX		:= g++ -std=c++11
 CC		:= gcc
 
-OPTFLAGS	:= -DNDEBUG -ffast-math -O3 -ftree-vectorize
+OPTFLAGS	:= -DNDEBUG -ffast-math -O3 -ftree-vectorize -mavx2 -mfma
 
 ARCHFLAGS	:= 
 

@@ -1,0 +1,6 @@
+tmp/
+lib/
+*.o
+benchmark/r3_bench
+benchmark/mixxx_sim_bench
+benchmark/audio_diff
