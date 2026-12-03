@@ -1962,6 +1962,8 @@ public:
         m_b = allocate_and_zero<double>(m_half + 1);
         m_c = allocate_and_zero<double>(m_half + 1);
         m_d = allocate_and_zero<double>(m_half + 1);
+        m_twCos = allocate_and_zero<double>(m_half);
+        m_twSin = allocate_and_zero<double>(m_half);
         m_a_and_b[0] = m_a;
         m_a_and_b[1] = m_b;
         m_c_and_d[0] = m_c;
@@ -1979,6 +1981,8 @@ public:
         deallocate(m_b);
         deallocate(m_c);
         deallocate(m_d);
+        deallocate(m_twCos);
+        deallocate(m_twSin);
     }
 
     int getSize() const {
@@ -2113,6 +2117,8 @@ private:
     double *m_b;
     double *m_c;
     double *m_d;
+    double *m_twCos;
+    double *m_twSin;
     double *m_a_and_b[2];
     double *m_c_and_d[2];
 
@@ -2152,6 +2158,19 @@ private:
             m_sincos[ix++] = cos(2.0 * phase);
         }
         
+        // Precompute twiddle tables indexed by [blockEnd + m] so inner butterfly
+        // loops can stream contiguous cos/sin values without recurrence drift
+        for (int blockEnd = 1; blockEnd < n; blockEnd <<= 1) {
+            int blockSize = blockEnd << 1;
+            double *tc = m_twCos + blockEnd;
+            double *ts = m_twSin + blockEnd;
+            for (int m = 0; m < blockEnd; ++m) {
+                double phase = 2.0 * M_PI * double(m) / double(blockSize);
+                tc[m] = cos(phase);
+                ts[m] = sin(phase);
+            }
+        }
+
         // sin and cos tables for real-complex transform
         ix = 0;
         for (i = 0; i < n/2; ++i) {
@@ -2228,10 +2247,6 @@ private:
                           double *BQ_R__ ro, double *BQ_R__ io,
                           bool inverse) {
 
-        // Following Don Cross's 1998 implementation, described by its
-        // author as public domain.
-        
-        // Because we are at heart a real-complex fft only, and we know that:
         const int n = m_half;
 
         for (int i = 0; i < n; ++i) {
@@ -2239,66 +2254,82 @@ private:
             ro[j] = ri[i];
             io[j] = ii[i];
         }
-        
-        int ix = 0;
-        int blockEnd = 1;
-        double ifactor = (inverse ? -1.0 : 1.0);
-        
-        for (int blockSize = 2; blockSize <= n; blockSize <<= 1) {
 
-            double sm1, sm2, cm1, cm2;
-
-            if (blockSize <= m_maxTabledBlock) {
-                sm1 = ifactor * m_sincos[ix++];
-                sm2 = ifactor * m_sincos[ix++];
-                cm1 = m_sincos[ix++];
-                cm2 = m_sincos[ix++];
-            } else {
-                double phase = 2.0 * M_PI / double(blockSize);
-                sm1 = ifactor * sin(phase);
-                sm2 = ifactor * sin(2.0 * phase);
-                cm1 = cos(phase);
-                cm2 = cos(2.0 * phase);
+        // Stage 1: blockSize = 2, blockEnd = 1 (twiddle = 1 + 0i)
+        if (n >= 2) {
+            for (int j = 0; j < n; j += 2) {
+                double r0 = ro[j], r1 = ro[j + 1];
+                double i0 = io[j], i1 = io[j + 1];
+                ro[j] = r0 + r1; ro[j + 1] = r0 - r1;
+                io[j] = i0 + i1; io[j + 1] = i0 - i1;
             }
-            
-            double w = 2 * cm1;
-            double ar[3], ai[3];
-            
-            for (int i = 0; i < n; i += blockSize) {
-                
-                ar[2] = cm2;
-                ar[1] = cm1;
-                
-                ai[2] = sm2;
-                ai[1] = sm1;
+        }
 
-                int j = i;
-                
-                for (int m = 0; m < blockEnd; ++m) {
-                    
-                    ar[0] = w * ar[1] - ar[2];
-                    ar[2] = ar[1];
-                    ar[1] = ar[0];
+        // Stage 2: blockSize = 4, blockEnd = 2 (twiddles = (1,0), (0, +/-1))
+        if (n >= 4) {
+            const double isign = inverse ? 1.0 : -1.0;
+            for (int j = 0; j < n; j += 4) {
+                double r0 = ro[j], r2 = ro[j + 2];
+                double i0 = io[j], i2 = io[j + 2];
+                ro[j] = r0 + r2; ro[j + 2] = r0 - r2;
+                io[j] = i0 + i2; io[j + 2] = i0 - i2;
 
-                    ai[0] = w * ai[1] - ai[2];
-                    ai[2] = ai[1];
-                    ai[1] = ai[0];
+                double r1 = ro[j + 1], r3 = ro[j + 3];
+                double i1 = io[j + 1], i3 = io[j + 3];
+                double tr = -isign * i3;
+                double ti =  isign * r3;
+                ro[j + 1] = r1 + tr; ro[j + 3] = r1 - tr;
+                io[j + 1] = i1 + ti; io[j + 3] = i1 - ti;
+            }
+        }
 
-                    int k = j + blockEnd;
-                    double tr = ar[0] * ro[k] - ai[0] * io[k];
-                    double ti = ar[0] * io[k] + ai[0] * ro[k];
+        // Remaining stages: blockSize >= 8, blockEnd >= 4 (vectorizable)
+        for (int blockEnd = 4; blockEnd < n; blockEnd <<= 1) {
+            const int blockSize = blockEnd << 1;
+            const double *const BQ_R__ tc = m_twCos + blockEnd;
+            const double *const BQ_R__ ts = m_twSin + blockEnd;
 
-                    ro[k] = ro[j] - tr;
-                    io[k] = io[j] - ti;
-
-                    ro[j] += tr;
-                    io[j] += ti;
-
-                    ++j;
+            if (!inverse) {
+                for (int i = 0; i < n; i += blockSize) {
+                    double *const BQ_R__ rj = ro + i;
+                    double *const BQ_R__ ij = io + i;
+                    double *const BQ_R__ rk = rj + blockEnd;
+                    double *const BQ_R__ ik = ij + blockEnd;
+#ifdef __GNUC__
+                    #pragma GCC ivdep
+#endif
+                    for (int m = 0; m < blockEnd; ++m) {
+                        double c = tc[m];
+                        double s = ts[m];
+                        double tr = c * rk[m] + s * ik[m];
+                        double ti = c * ik[m] - s * rk[m];
+                        rk[m] = rj[m] - tr;
+                        ik[m] = ij[m] - ti;
+                        rj[m] += tr;
+                        ij[m] += ti;
+                    }
+                }
+            } else {
+                for (int i = 0; i < n; i += blockSize) {
+                    double *const BQ_R__ rj = ro + i;
+                    double *const BQ_R__ ij = io + i;
+                    double *const BQ_R__ rk = rj + blockEnd;
+                    double *const BQ_R__ ik = ij + blockEnd;
+#ifdef __GNUC__
+                    #pragma GCC ivdep
+#endif
+                    for (int m = 0; m < blockEnd; ++m) {
+                        double c = tc[m];
+                        double s = ts[m];
+                        double tr = c * rk[m] - s * ik[m];
+                        double ti = c * ik[m] + s * rk[m];
+                        rk[m] = rj[m] - tr;
+                        ik[m] = ij[m] - ti;
+                        rj[m] += tr;
+                        ij[m] += ti;
+                    }
                 }
             }
-
-            blockEnd = blockSize;
         }
     }
 };
