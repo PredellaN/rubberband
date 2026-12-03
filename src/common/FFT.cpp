@@ -29,6 +29,11 @@
 #include "VectorOpsComplex.h"
 #include "mathmisc.h"
 
+#ifdef __linux__
+#include <dlfcn.h>
+#include <mutex>
+#endif
+
 // Define USE_FFTW_WISDOM if you are defining HAVE_FFTW3 and you want
 // to use FFTW_MEASURE mode with persistent wisdom files. This will
 // make things much slower on first use if no suitable wisdom has been
@@ -1946,6 +1951,37 @@ private:
 
 class D_Builtin : public FFTImpl
 {
+#ifdef __linux__
+    // Optional runtime-loaded FFTW3 backend so builds without -lfftw3 still
+    // get SIMD-accelerated 1D r2c/c2r transforms when libfftw3.so.3 is present
+    struct DynFFTW {
+        using plan_t = void *;
+        using cpx_t = double[2];
+        plan_t (*plan_r2c)(int, double *, cpx_t *, unsigned) = nullptr;
+        plan_t (*plan_c2r)(int, cpx_t *, double *, unsigned) = nullptr;
+        void (*exec_r2c)(plan_t, double *, cpx_t *) = nullptr;
+        void (*exec_c2r)(plan_t, cpx_t *, double *) = nullptr;
+        void (*destroy)(plan_t) = nullptr;
+        std::mutex mtx;
+        bool ok = false;
+
+        DynFFTW() {
+            void *h = dlopen("libfftw3.so.3", RTLD_LAZY);
+            if (!h) return;
+            plan_r2c = reinterpret_cast<decltype(plan_r2c)>(dlsym(h, "fftw_plan_dft_r2c_1d"));
+            plan_c2r = reinterpret_cast<decltype(plan_c2r)>(dlsym(h, "fftw_plan_dft_c2r_1d"));
+            exec_r2c = reinterpret_cast<decltype(exec_r2c)>(dlsym(h, "fftw_execute_dft_r2c"));
+            exec_c2r = reinterpret_cast<decltype(exec_c2r)>(dlsym(h, "fftw_execute_dft_c2r"));
+            destroy  = reinterpret_cast<decltype(destroy)>(dlsym(h, "fftw_destroy_plan"));
+            ok = (plan_r2c && plan_c2r && exec_r2c && exec_c2r && destroy);
+        }
+        static DynFFTW &instance() {
+            static DynFFTW inst;
+            return inst;
+        }
+    };
+#endif
+
 public:
     D_Builtin(int size) :
         m_size(size),
@@ -1969,9 +2005,40 @@ public:
         m_c_and_d[0] = m_c;
         m_c_and_d[1] = m_d;
         makeTables();
+#ifdef __linux__
+        m_fftwIn = nullptr;
+        m_fftwPacked = nullptr;
+        m_planF = nullptr;
+        m_planI = nullptr;
+        auto &fw = DynFFTW::instance();
+        if (fw.ok) {
+            m_fftwIn = allocate_and_zero<double>(m_size);
+            m_fftwPacked = allocate_and_zero<double>((m_half + 1) * 2);
+            // FFTW plan creation/destruction is not thread-safe; serialize under fw.mtx
+            std::lock_guard<std::mutex> lock(fw.mtx);
+            constexpr unsigned FFTW_ESTIMATE_FLAG = 64U;
+            m_planF = fw.plan_r2c(m_size, m_fftwIn,
+                                  reinterpret_cast<DynFFTW::cpx_t *>(m_fftwPacked),
+                                  FFTW_ESTIMATE_FLAG);
+            m_planI = fw.plan_c2r(m_size,
+                                  reinterpret_cast<DynFFTW::cpx_t *>(m_fftwPacked),
+                                  m_fftwIn,
+                                  FFTW_ESTIMATE_FLAG);
+        }
+#endif
     }
 
     ~D_Builtin() {
+#ifdef __linux__
+        auto &fw = DynFFTW::instance();
+        if (fw.ok) {
+            std::lock_guard<std::mutex> lock(fw.mtx);
+            if (m_planF) fw.destroy(m_planF);
+            if (m_planI) fw.destroy(m_planI);
+        }
+        if (m_fftwIn) deallocate(m_fftwIn);
+        if (m_fftwPacked) deallocate(m_fftwPacked);
+#endif
         deallocate(m_table);
         deallocate(m_sincos);
         deallocate(m_sincos_r);
@@ -2121,6 +2188,12 @@ private:
     double *m_twSin;
     double *m_a_and_b[2];
     double *m_c_and_d[2];
+#ifdef __linux__
+    double *m_fftwIn;
+    double *m_fftwPacked;
+    void *m_planF;
+    void *m_planI;
+#endif
 
     void makeTables() {
 
@@ -2184,6 +2257,30 @@ private:
     template <typename T>
     void transformF(const T *BQ_R__ ri,
                     double *BQ_R__ ro, double *BQ_R__ io) {
+#ifdef __linux__
+        if (m_planF) {
+            auto &fw = DynFFTW::instance();
+            if (sizeof(T) == sizeof(double)) {
+                fw.exec_r2c(m_planF,
+                            const_cast<double *>(reinterpret_cast<const double *>(ri)),
+                            reinterpret_cast<DynFFTW::cpx_t *>(m_fftwPacked));
+            } else {
+                for (int i = 0; i < m_size; ++i) m_fftwIn[i] = ri[i];
+                fw.exec_r2c(m_planF, m_fftwIn,
+                            reinterpret_cast<DynFFTW::cpx_t *>(m_fftwPacked));
+            }
+            // Unpack interleaved FFTW complex output into split real/imag arrays
+            const double *const BQ_R__ pk = m_fftwPacked;
+#ifdef __GNUC__
+            #pragma GCC ivdep
+#endif
+            for (int i = 0; i <= m_half; ++i) {
+                ro[i] = pk[i * 2];
+                io[i] = pk[i * 2 + 1];
+            }
+            return;
+        }
+#endif
 
         int halfhalf = m_half / 2;
         for (int i = 0; i < m_half; ++i) {
@@ -2216,6 +2313,30 @@ private:
     template <typename T>
     void transformI(const double *BQ_R__ ri, const double *BQ_R__ ii,
                     T *BQ_R__ ro) {
+#ifdef __linux__
+        if (m_planI) {
+            auto &fw = DynFFTW::instance();
+            double *const BQ_R__ pk = m_fftwPacked;
+#ifdef __GNUC__
+            #pragma GCC ivdep
+#endif
+            for (int i = 0; i <= m_half; ++i) {
+                pk[i * 2] = ri[i];
+                pk[i * 2 + 1] = ii[i];
+            }
+            if (sizeof(T) == sizeof(double)) {
+                fw.exec_c2r(m_planI,
+                            reinterpret_cast<DynFFTW::cpx_t *>(m_fftwPacked),
+                            reinterpret_cast<double *>(ro));
+            } else {
+                fw.exec_c2r(m_planI,
+                            reinterpret_cast<DynFFTW::cpx_t *>(m_fftwPacked),
+                            m_fftwIn);
+                for (int i = 0; i < m_size; ++i) ro[i] = static_cast<T>(m_fftwIn[i]);
+            }
+            return;
+        }
+#endif
         
         int halfhalf = m_half / 2;
         m_vr[0] = ri[0] + ri[m_half];
