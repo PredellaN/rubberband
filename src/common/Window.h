@@ -82,8 +82,30 @@ public:
         v_multiply(dst, src, m_cache, m_size);
     }
 
+    // Window and fftshift in one pass by writing swapped halves directly
+    inline void cutShifted(const T *const R__ src, T *const R__ dst) const {
+        const int half = m_size >> 1;
+        v_multiply(dst + half, src, m_cache, half);
+        v_multiply(dst, src + half, m_cache + half, half);
+    }
+
+    inline void scale(T factor) {
+        v_scale(m_cache, factor, m_size);
+    }
+
     inline void cutAndAdd(const T *const R__ src, T *const R__ dst) const {
         v_multiply_and_add(dst, src, m_cache, m_size);
+    }
+
+    inline void cutAndAddRange(const T *const R__ src, T *const R__ dst,
+                               int offset, int count) const {
+        v_multiply_and_add(dst, src + offset, m_cache + offset, count);
+    }
+
+    // Window a slice using a non-zero window offset (used for circular buffer wrap-around)
+    inline void cutAndAddSlice(const T *const R__ src, T *const R__ dst,
+                               int winOffset, int count) const {
+        v_multiply_and_add(dst, src, m_cache + winOffset, count);
     }
     
     inline void add(T *const R__ dst, T scale) const {

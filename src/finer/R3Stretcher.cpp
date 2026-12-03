@@ -1196,7 +1196,8 @@ R3Stretcher::analyseChannel(int c, int inhop, int prevInhop, int prevOuthop)
         int fftSize = it.first;
         if (fftSize == classify) continue;
         int offset = (longest - fftSize) / 2;
-        m_scaleData.at(fftSize)->analysisWindow.cut
+        // cutShifted writes swapped halves directly, eliminating the separate v_fftshift pass
+        m_scaleData.at(fftSize)->analysisWindow.cutShifted
             (buf + offset, it.second->timeDomain.data());
     }
 
@@ -1210,7 +1211,7 @@ R3Stretcher::analyseChannel(int c, int inhop, int prevInhop, int prevOuthop)
         // populate the readahead from further down the long
         // unwindowed frame.
 
-        m_scaleData.at(classify)->analysisWindow.cut
+        m_scaleData.at(classify)->analysisWindow.cutShifted
             (buf + (longest - classify) / 2 + inhop,
              readahead.timeDomain.data());
 
@@ -1224,7 +1225,7 @@ R3Stretcher::analyseChannel(int c, int inhop, int prevInhop, int prevOuthop)
     }
     
     if (!copyFromReadahead) {
-        m_scaleData.at(classify)->analysisWindow.cut
+        m_scaleData.at(classify)->analysisWindow.cutShifted
             (buf + (longest - classify) / 2,
              classifyScale->timeDomain.data());
     }
@@ -1249,7 +1250,6 @@ R3Stretcher::analyseChannel(int c, int inhop, int prevInhop, int prevOuthop)
                    classifyScale->bufSize);
         }
 
-        v_fftshift(readahead.timeDomain.data(), classify);
         m_scaleData.at(classify)->fft.forward(readahead.timeDomain.data(),
                                               classifyScale->real.data(),
                                               classifyScale->imag.data());
@@ -1291,8 +1291,6 @@ R3Stretcher::analyseChannel(int c, int inhop, int prevInhop, int prevOuthop)
         
         auto &scale = it.second;
         
-        v_fftshift(scale->timeDomain.data(), fftSize);
-
         m_scaleData.at(fftSize)->fft.forward(scale->timeDomain.data(),
                                              scale->real.data(),
                                              scale->imag.data());
@@ -1602,13 +1600,13 @@ R3Stretcher::synthesiseChannel(int c, int outhop, bool draining)
             v_zero(scale->imag.data(), lowBin);
         }
 
-        v_scale(scale->mag.data() + lowBin, winscale, highBin - lowBin);
-
-        v_polar_to_cartesian(scale->real.data() + lowBin,
-                             scale->imag.data() + lowBin,
-                             scale->mag.data() + lowBin,
-                             scale->advancedPhase.data() + lowBin,
-                             highBin - lowBin);
+        // Fuse window scaling and polar-to-cartesian conversion in one pass
+        v_polar_to_cartesian_scaled(scale->real.data() + lowBin,
+                                    scale->imag.data() + lowBin,
+                                    scale->mag.data() + lowBin,
+                                    scale->advancedPhase.data() + lowBin,
+                                    winscale,
+                                    highBin - lowBin);
         
         if (highBin < scale->bufSize) {
             v_zero(scale->real.data() + highBin, scale->bufSize - highBin);
@@ -1618,25 +1616,38 @@ R3Stretcher::synthesiseChannel(int c, int outhop, bool draining)
         scaleData->fft.inverse(scale->real.data(),
                                scale->imag.data(),
                                scale->timeDomain.data());
-        
-        v_fftshift(scale->timeDomain.data(), fftSize);
 
         // Synthesis window may be shorter than analysis window, so
         // copy and cut only from the middle of the time-domain frame;
-        // and the accumulator length always matches the longest FFT
-        // size, so as to make mixing straightforward, so there is an
-        // additional offset needed for the target
+        // read directly from the un-fftshifted IFFT output (swapped halves)
+        // into the power-of-2 circular accumulator.
                 
         int synthesisWindowSize = scaleData->synthesisWindow.getSize();
+        int halfFft = fftSize >> 1;
+        int synHalf = synthesisWindowSize >> 1;
         int fromOffset = (fftSize - synthesisWindowSize) / 2;
         int toOffset = (longest - synthesisWindowSize) / 2;
 
-        scaleData->synthesisWindow.cutAndAdd
-            (scale->timeDomain.data() + fromOffset,
-             scale->accumulator.data() + toOffset);
+        const int accCap = scale->accumulator.size();
+        const int accMask = scale->accumulatorMask;
+
+        // Write synthesis halves into the circular accumulator, splitting at wrap-around
+        auto cutAndAddCircular = [&](const process_t *src, int winOffset, int count, int dstOffset) {
+            const int writeStart = (scale->accumulatorReadIdx + dstOffset) & accMask;
+            const int firstPart = std::min(count, accCap - writeStart);
+            scaleData->synthesisWindow.cutAndAddSlice
+                (src, scale->accumulator.data() + writeStart, winOffset, firstPart);
+            if (firstPart < count) {
+                scaleData->synthesisWindow.cutAndAddSlice
+                    (src + firstPart, scale->accumulator.data(), winOffset + firstPart, count - firstPart);
+            }
+        };
+
+        cutAndAddCircular(scale->timeDomain.data() + halfFft + fromOffset, 0, synHalf, toOffset);
+        cutAndAddCircular(scale->timeDomain.data(), synHalf, synHalf, toOffset + synHalf);
     }
 
-    // Mix this channel and move the accumulator along
+    // Mix this channel and advance the circular accumulator
             
     float *mixptr = cd->mixdown.data();
     v_zero(mixptr, outhop);
@@ -1645,13 +1656,22 @@ R3Stretcher::synthesiseChannel(int c, int outhop, bool draining)
         auto &scale = it.second;
 
         process_t *accptr = scale->accumulator.data();
-        for (int i = 0; i < outhop; ++i) {
-            mixptr[i] += float(accptr[i]);
+        const int accCap = scale->accumulator.size();
+        const int accMask = scale->accumulatorMask;
+        const int readIdx = scale->accumulatorReadIdx;
+        const int firstPart = std::min(outhop, accCap - readIdx);
+
+        for (int i = 0; i < firstPart; ++i) {
+            mixptr[i] += float(accptr[readIdx + i]);
+            accptr[readIdx + i] = process_t(0);
+        }
+        const int secondPart = outhop - firstPart;
+        for (int i = 0; i < secondPart; ++i) {
+            mixptr[firstPart + i] += float(accptr[i]);
+            accptr[i] = process_t(0);
         }
 
-        int n = scale->accumulator.size() - outhop;
-        v_move(accptr, accptr + outhop, n);
-        v_zero(accptr + n, outhop);
+        scale->accumulatorReadIdx = (readIdx + outhop) & accMask;
 
         if (draining) {
             if (scale->accumulatorFill > outhop) {
@@ -1662,7 +1682,7 @@ R3Stretcher::synthesiseChannel(int c, int outhop, bool draining)
                 scale->accumulatorFill = 0;
             }
         } else {
-            scale->accumulatorFill = scale->accumulator.size();
+            scale->accumulatorFill = longest;
         }
     }
 }

@@ -106,6 +106,24 @@ void v_polar_to_cartesian(T *const R__ real,
     v_multiply(imag, mag, count);
 }
 
+// Fused v_scale(mag, scale) + v_polar_to_cartesian in a single pass
+template<typename S, typename T> // S source, T target
+void v_polar_to_cartesian_scaled(T *const R__ real,
+                                 T *const R__ imag,
+                                 const S *const R__ mag,
+                                 const S *const R__ phase,
+                                 const S scale,
+                                 const int count)
+{
+    for (int i = 0; i < count; ++i) {
+        T re, im;
+        c_phasor<T>(&re, &im, T(phase[i]));
+        const T m = T(mag[i]) * T(scale);
+        real[i] = re * m;
+        imag[i] = im * m;
+    }
+}
+
 template<typename T>
 void v_polar_interleaved_to_cartesian_inplace(T *const R__ srcdst,
                                               const int count)

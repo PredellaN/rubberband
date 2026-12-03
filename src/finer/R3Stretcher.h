@@ -156,8 +156,17 @@ protected:
         FixedVector<process_t> advancedPhase;
         FixedVector<process_t> prevMag;
         FixedVector<process_t> pendingKick;
+        // Power-of-2 circular accumulator avoids v_move/v_zero on every synthesis hop
         FixedVector<process_t> accumulator;
+        int accumulatorReadIdx;
+        int accumulatorMask;
         int accumulatorFill;
+
+        static int nextPow2(int v) {
+            int p = 1;
+            while (p < v) p <<= 1;
+            return p;
+        }
 
         ChannelScaleData(int _fftSize, int _longestFftSize) :
             fftSize(_fftSize),
@@ -170,7 +179,9 @@ protected:
             advancedPhase(bufSize, 0.f),
             prevMag(bufSize, 0.f),
             pendingKick(bufSize, 0.f),
-            accumulator(_longestFftSize, 0.f),
+            accumulator(nextPow2(_longestFftSize), 0.f),
+            accumulatorReadIdx(0),
+            accumulatorMask(nextPow2(_longestFftSize) - 1),
             accumulatorFill(0)
         { }
 
@@ -178,6 +189,7 @@ protected:
             v_zero(prevMag.data(), prevMag.size());
             v_zero(pendingKick.data(), pendingKick.size());
             v_zero(accumulator.data(), accumulator.size());
+            accumulatorReadIdx = 0;
             accumulatorFill = 0;
         }
 
