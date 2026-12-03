@@ -113,10 +113,7 @@ public:
         
         const int n = m_parameters.binCount;
 
-        for (int i = 0; i < n; ++i) {
-            m_hFilters->push(i, mag[i]);
-            m_hf[i] = m_hFilters->get(i);
-        }
+        m_hFilters->pushAndGetAll(mag, m_hf, n);
 
         v_copy(m_vf, mag, n);
         MovingMedian<process_t>::filter(*m_vFilter, m_vf, n);
@@ -127,15 +124,18 @@ public:
             m_vf = lagged;
         }
 
-        process_t eps = 1.0e-7;
-            
+        // Compare via multiplication rather than division (hf / (vf + eps) > hThresh)
+        const process_t eps = 1.0e-7;
+        const process_t hThresh = process_t(m_parameters.harmonicThreshold);
+        const process_t pThresh = process_t(m_parameters.percussiveThreshold);
+
         for (int i = 0; i < n; ++i) {
+            const process_t hf = m_hf[i];
+            const process_t vf = m_vf[i];
             Classification c;
-            if (process_t(m_hf[i]) / (process_t(m_vf[i]) + eps) >
-                m_parameters.harmonicThreshold) {
+            if (hf > hThresh * (vf + eps)) {
                 c = Classification::Harmonic;
-            } else if (process_t(m_vf[i]) / (process_t(m_hf[i]) + eps) >
-                       m_parameters.percussiveThreshold) {
+            } else if (vf > pThresh * (hf + eps)) {
                 c = Classification::Percussive;
             } else {
                 c = Classification::Residual;
