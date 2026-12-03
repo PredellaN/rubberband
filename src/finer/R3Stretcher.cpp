@@ -212,7 +212,10 @@ R3Stretcher::setTimeRatio(double ratio)
         }
     }
 
-    if (ratio == m_timeRatio) return;
+    if (ratio == m_timeRatio ||
+        (ratio != 1.0 && m_timeRatio != 1.0 && std::abs(ratio - m_timeRatio) < 1e-5)) {
+        return;
+    }
     m_timeRatio = ratio;
     calculateHop();
 }
@@ -228,7 +231,10 @@ R3Stretcher::setPitchScale(double scale)
         }
     }
 
-    if (scale == m_pitchScale) return;
+    if (scale == m_pitchScale ||
+        (scale != 1.0 && m_pitchScale != 1.0 && std::abs(scale - m_pitchScale) < 1e-5)) {
+        return;
+    }
     m_pitchScale = scale;
     calculateHop();
 }

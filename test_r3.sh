@@ -40,7 +40,7 @@ ffmpeg -y -v error -i "$INPUT_MP3" -vn -f f32le -acodec pcm_f32le "$INPUT_F32"
 printf "Input: %s\n" "$INPUT_MP3"
 printf "Format: %s Hz, %s ch, %.3f s\n\n" "$SAMPLE_RATE" "$CHANNELS" "$DURATION"
 
-echo "=== 3. Running RubberBand R3 vs R3 Short Window (+8% tempo, keylock) ==="
+echo "=== 3. Running RubberBand R3 Short Window (+8% tempo, keylock) ==="
 
 run_case() {
     local engine="$1"
@@ -50,19 +50,15 @@ run_case() {
         "$INPUT_F32" "$out_wav" "$SAMPLE_RATE" "$CHANNELS" "$TEMPO_MULT" "$engine" "$mode"
 }
 
-R3_OFFLINE=$(run_case r3 offline "$TMP_DIR/output_r3_offline.wav")
 R3_SHORT_OFFLINE=$(run_case r3-short offline "$TMP_DIR/output_r3_short_offline.wav")
-R3_REALTIME=$(run_case r3 realtime "$TMP_DIR/output_r3_realtime.wav")
 R3_SHORT_REALTIME=$(run_case r3-short realtime "$TMP_DIR/output_r3_short_realtime.wav")
 
-echo "$R3_OFFLINE"
 echo "$R3_SHORT_OFFLINE"
-echo "$R3_REALTIME"
 echo "$R3_SHORT_REALTIME"
 echo ""
 
 echo "=== 4. Performance Summary ==="
-python3 - "$R3_OFFLINE" "$R3_SHORT_OFFLINE" "$R3_REALTIME" "$R3_SHORT_REALTIME" <<'PY'
+python3 - "$R3_SHORT_OFFLINE" "$R3_SHORT_REALTIME" <<'PY'
 import sys
 
 def parse(line):
@@ -78,20 +74,11 @@ def parse(line):
     }
 
 rows = [parse(arg) for arg in sys.argv[1:]]
-by_key = {(r["engine"], r["mode"]): r for r in rows}
 
 print(f"{'Engine':<12} {'Mode':<10} {'Elapsed (s)':>12} {'Elapsed (ms)':>13} {'Speed (RTF)':>12} {'Output (s)':>11}")
 print("-" * 74)
 for r in rows:
     print(f"{r['engine']:<12} {r['mode']:<10} {r['elapsed_s']:>12.3f} {r['elapsed_ms']:>13.1f} {r['rtf']:>11.2f}x {r['output_s']:>11.3f}")
-
-print()
-for mode in ("offline", "realtime"):
-    t_std = by_key[("r3", mode)]["elapsed_s"]
-    t_short = by_key[("r3-short", mode)]["elapsed_s"]
-    speedup = t_std / t_short
-    reduction = (1.0 - t_short / t_std) * 100.0
-    print(f"[{mode}] R3 Short Window vs R3 Standard: {speedup:.2f}x faster ({reduction:.1f}% time reduction)")
 PY
 
 echo ""

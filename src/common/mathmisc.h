@@ -44,8 +44,13 @@ inline float modf(float x, float y) {
 inline double princarg(double a) {
     return mod(a + M_PI, -2.0 * M_PI) + M_PI;
 }
+inline float princarg(float a) {
+    constexpr float twoPi = 6.28318530717958647692f;
+    constexpr float invTwoPi = 0.15915494309189533577f;
+    return a - twoPi * floorf((a + 3.14159265358979323846f) * invTwoPi);
+}
 inline float princargf(float a) {
-    return modf(a + (float)M_PI, -2.f * (float)M_PI) + (float)M_PI;
+    return princarg(a);
 }
 
 inline int binForFrequency(double f, int fftSize, double sampleRate) {
