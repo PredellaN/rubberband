@@ -30,6 +30,7 @@
 #include "../common/mathmisc.h"
 #include "../common/Profiler.h"
 
+#include <cstdint>
 #include <vector>
 
 namespace RubberBand {
@@ -138,7 +139,8 @@ public:
 
 protected:
     Parameters m_parameters;
-    std::vector<int> m_numeric;
+    // Compact uint8_t storage (only 3 classification values: 0, 1, 2)
+    std::vector<uint8_t> m_numeric;
     HistogramFilter m_classFilter;
 
     BinSegmenter(const BinSegmenter &) =delete;

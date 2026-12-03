@@ -111,9 +111,20 @@ public:
         if (m_mode >= 0) {
             return m_mode;
         }
+        int nvalues = getNValues();
+        // Fast unrolled path for 3-class histograms (Harmonic/Percussive/Residual)
+        if (nvalues == 3) {
+            const int h0 = m_histogram[0];
+            const int h1 = m_histogram[1];
+            const int h2 = m_histogram[2];
+            int mode = (h1 > h0) ? 1 : 0;
+            int maxh = (h1 > h0) ? h1 : h0;
+            if (h2 > maxh) mode = 2;
+            m_mode = mode;
+            return mode;
+        }
         int max = 0;
         int mode = 0;
-        int nvalues = getNValues();
         for (int i = 0; i < nvalues; ++i) {
             int h = m_histogram[i];
             if (i == 0 || h > max) {
@@ -129,20 +140,21 @@ public:
     // a median filter unless modal is true. Array has length n.
     // Modifies both the filter and the array.
     //
-    static void filter(HistogramFilter &f, int *v, int n, bool modal = false) {
+    template <typename T>
+    static void filter(HistogramFilter &f, T *v, int n, bool modal = false) {
         f.reset();
         int flen = f.getFilterLength();
         int i = -(flen / 2);
         int j = 0;
         while (i != n) {
             if (j < n) {
-                f.push(v[j]);
+                f.push(static_cast<int>(v[j]));
             } else if (j >= flen) {
                 f.drop();
             }
             if (i >= 0) {
                 int m = modal ? f.getMode() : f.getMedian();
-                v[i] = m;
+                v[i] = static_cast<T>(m);
             }
             ++i;
             ++j;
@@ -151,36 +163,41 @@ public:
 
     // As above but with a vector argument
     //
-    static void filter(HistogramFilter &f, std::vector<int> &v, bool modal = false) {
-        filter(f, v.data(), v.size(), modal);
+    template <typename T>
+    static void filter(HistogramFilter &f, std::vector<T> &v, bool modal = false) {
+        filter(f, v.data(), static_cast<int>(v.size()), modal);
     }
 
     // Convenience function that median-filters an array
     // in-place. Array has length n. Modifies both the filter and the
     // array.
     //
-    static void medianFilter(HistogramFilter &f, int *v, int n) {
+    template <typename T>
+    static void medianFilter(HistogramFilter &f, T *v, int n) {
         filter(f, v, n, false);
     }
 
     // As above but with a vector argument
     //
-    static void medianFilter(HistogramFilter &f, std::vector<int> &v) {
-        medianFilter(f, v.data(), v.size());
+    template <typename T>
+    static void medianFilter(HistogramFilter &f, std::vector<T> &v) {
+        medianFilter(f, v.data(), static_cast<int>(v.size()));
     }
 
     // Convenience function that modal-filters an array
     // in-place. Array has length n. Modifies both the filter and the
     // array.
     //
-    static void modalFilter(HistogramFilter &f, int *v, int n) {
+    template <typename T>
+    static void modalFilter(HistogramFilter &f, T *v, int n) {
         filter(f, v, n, true);
     }
 
     // As above but with a vector argument
     //
-    static void modalFilter(HistogramFilter &f, std::vector<int> &v) {
-        modalFilter(f, v.data(), v.size());
+    template <typename T>
+    static void modalFilter(HistogramFilter &f, std::vector<T> &v) {
+        modalFilter(f, v.data(), static_cast<int>(v.size()));
     }
     
 private:
