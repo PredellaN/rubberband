@@ -34,6 +34,10 @@
 #include <sstream>
 #include <functional>
 
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
 namespace RubberBand
 {
 
@@ -178,70 +182,233 @@ public:
         process_t omegaFactor = 2.0 * M_PI * process_t(inhop) /
             process_t(m_parameters.fftSize);
         for (int c = 0; c < channels; ++c) {
-            for (int i = lowest; i <= highest; ++i) {
+            const process_t *const phIn = phase[c];
+            process_t *const prevIn = m_prevInPhase[c];
+            const process_t *const prevOut = m_prevOutPhase[c];
+            process_t *const unl = m_unlocked[c];
+            int i = lowest;
+#ifdef __AVX2__
+            // Vectorized unlocked phase advance: princarg(x) = (x + pi) - 2*pi*floor((x + pi) / 2*pi) - pi
+            if (sizeof(process_t) == sizeof(double)) {
+                const __m256d vOmegaFactor = _mm256_set1_pd(double(omegaFactor));
+                const __m256d vRatio = _mm256_set1_pd(double(ratio));
+                const __m256d vPi = _mm256_set1_pd(3.14159265358979323846);
+                const __m256d vTwoPi = _mm256_set1_pd(6.28318530717958647692);
+                const __m256d vNegInvTwoPi = _mm256_set1_pd(-0.15915494309189533577);
+                const __m256d vStep = _mm256_set_pd(3.0, 2.0, 1.0, 0.0);
+                const double *pIn = reinterpret_cast<const double *>(phIn);
+                double *pPrevIn = reinterpret_cast<double *>(prevIn);
+                const double *pPrevOut = reinterpret_cast<const double *>(prevOut);
+                double *pUnl = reinterpret_cast<double *>(unl);
+                for (; i + 4 <= highest + 1; i += 4) {
+                    __m256d idx = _mm256_add_pd(_mm256_set1_pd(double(i)), vStep);
+                    __m256d omega = _mm256_mul_pd(vOmegaFactor, idx);
+                    __m256d ph = _mm256_loadu_pd(pIn + i);
+                    __m256d expected = _mm256_add_pd(_mm256_loadu_pd(pPrevIn + i), omega);
+                    __m256d diff = _mm256_sub_pd(ph, expected);
+                    __m256d x = _mm256_add_pd(diff, vPi);
+                    __m256d k = _mm256_floor_pd(_mm256_mul_pd(x, vNegInvTwoPi));
+                    __m256d err = _mm256_add_pd(_mm256_fmadd_pd(vTwoPi, k, x), vPi);
+                    __m256d adv = _mm256_mul_pd(vRatio, _mm256_add_pd(omega, err));
+                    _mm256_storeu_pd(pUnl + i, _mm256_add_pd(_mm256_loadu_pd(pPrevOut + i), adv));
+                    _mm256_storeu_pd(pPrevIn + i, ph);
+                }
+            } else if (sizeof(process_t) == sizeof(float)) {
+                const __m256 vOmegaFactor = _mm256_set1_ps(float(omegaFactor));
+                const __m256 vRatio = _mm256_set1_ps(float(ratio));
+                const __m256 vPi = _mm256_set1_ps(3.14159265358979323846f);
+                const __m256 vTwoPi = _mm256_set1_ps(6.28318530717958647692f);
+                const __m256 vNegInvTwoPi = _mm256_set1_ps(-0.15915494309189533577f);
+                const __m256 vStep = _mm256_set_ps(7.f, 6.f, 5.f, 4.f, 3.f, 2.f, 1.f, 0.f);
+                const float *pIn = reinterpret_cast<const float *>(phIn);
+                float *pPrevIn = reinterpret_cast<float *>(prevIn);
+                const float *pPrevOut = reinterpret_cast<const float *>(prevOut);
+                float *pUnl = reinterpret_cast<float *>(unl);
+                for (; i + 8 <= highest + 1; i += 8) {
+                    __m256 idx = _mm256_add_ps(_mm256_set1_ps(float(i)), vStep);
+                    __m256 omega = _mm256_mul_ps(vOmegaFactor, idx);
+                    __m256 ph = _mm256_loadu_ps(pIn + i);
+                    __m256 expected = _mm256_add_ps(_mm256_loadu_ps(pPrevIn + i), omega);
+                    __m256 diff = _mm256_sub_ps(ph, expected);
+                    __m256 x = _mm256_add_ps(diff, vPi);
+                    __m256 k = _mm256_floor_ps(_mm256_mul_ps(x, vNegInvTwoPi));
+                    __m256 err = _mm256_add_ps(_mm256_fmadd_ps(vTwoPi, k, x), vPi);
+                    __m256 adv = _mm256_mul_ps(vRatio, _mm256_add_ps(omega, err));
+                    _mm256_storeu_ps(pUnl + i, _mm256_add_ps(_mm256_loadu_ps(pPrevOut + i), adv));
+                    _mm256_storeu_ps(pPrevIn + i, ph);
+                }
+            }
+#endif
+            for (; i <= highest; ++i) {
                 process_t omega = omegaFactor * process_t(i);
-                process_t expected = m_prevInPhase[c][i] + omega;
-                process_t error = princarg(phase[c][i] - expected);
+                process_t ph = phIn[i];
+                process_t expected = prevIn[i] + omega;
+                process_t error = princarg(ph - expected);
                 process_t advance = ratio * (omega + error);
-                m_unlocked[c][i] = m_prevOutPhase[c][i] + advance;
+                unl[i] = prevOut[i] + advance;
+                prevIn[i] = ph;
             }
         }
 
+        const process_t binToFreq = process_t(m_parameters.sampleRate) /
+            process_t(m_parameters.fftSize);
+        const process_t freqToBin = process_t(m_parameters.fftSize) /
+            process_t(m_parameters.sampleRate);
+
+        // Preconvert frequency ranges into inclusive [b0, b1] bin bounds once per hop
+        // so the inner loop uses integer comparisons instead of per-bin frequencyForBin()
+        auto rangeToBins = [&](const Guide::Range &r, int &b0, int &b1) {
+            if (!r.present || r.f1 <= r.f0) {
+                b0 = 1;
+                b1 = 0;
+                return;
+            }
+            int lo = static_cast<int>(std::ceil(r.f0 * freqToBin));
+            int hi = static_cast<int>(std::ceil(r.f1 * freqToBin)) - 1;
+            if (lo > 0 && process_t(lo - 1) * binToFreq >= r.f0) --lo;
+            if (hi + 1 <= highest && process_t(hi + 1) * binToFreq < r.f1) ++hi;
+            b0 = std::max(lo, lowest);
+            b1 = std::min(hi, highest);
+        };
+
         for (int c = 0; c < channels; ++c) {
             const Guide::Guidance *g = guidance[c];
+            const process_t *const phIn = phase[c];
+            const process_t *const unl = m_unlocked[c];
+            process_t *const phOut = outPhase[c];
+
+            int pr0, pr1, k0, k1, prOther0 = 1, prOther1 = 0;
+            int hu0, hu1, cl0, cl1;
+            rangeToBins(g->phaseReset, pr0, pr1);
+            rangeToBins(g->kick, k0, k1);
+            if (usingMidSide && channels == 2 && c == 0) {
+                rangeToBins(guidance[1]->phaseReset, prOther0, prOther1);
+            }
+            rangeToBins(g->highUnlocked, hu0, hu1);
+            rangeToBins(g->channelLock, cl0, cl1);
+
+            int clOther0 = 1, clOther1 = 0;
+            if (channels == 2 && cl0 <= cl1) {
+                rangeToBins(guidance[1 - c]->channelLock, clOther0, clOther1);
+            }
+
             int phaseLockBand = 0;
-            for (int i = lowest; i <= highest; ++i) {
-                process_t f = frequencyForBin
-                    (i, m_parameters.fftSize, m_parameters.sampleRate);
-                while (f > g->phaseLockBands[phaseLockBand].f1 &&
-                       phaseLockBand + 1 < g->phaseLockBandCount) {
-                    ++phaseLockBand;
-                }
-                process_t ph = 0.0;
-                if (inRange(f, g->phaseReset) || inRange(f, g->kick)) {
-                    ph = phase[c][i];
-                } else if (usingMidSide && channels == 2 &&
-                           c == 0 && inRange(f, guidance[1]->phaseReset)) {
-                    ph = phase[c][i];
-                } else if (inhop == outhop) {
-                    ph = m_unlocked[c][i];
-                } else if (inRange (f, g->highUnlocked)) {
-                    ph = m_unlocked[c][i];
+            int nextBandBin = highest + 1;
+            auto updateBandBin = [&]() {
+                if (phaseLockBand + 1 < g->phaseLockBandCount) {
+                    process_t f1 = g->phaseLockBands[phaseLockBand].f1;
+                    int b = static_cast<int>(std::floor(f1 * freqToBin)) + 1;
+                    while (b > lowest && process_t(b - 1) * binToFreq > f1) --b;
+                    while (b <= highest && process_t(b) * binToFreq <= f1) ++b;
+                    nextBandBin = b;
                 } else {
-                    int peak = m_currentPeaks[c][i];
-                    int prevPeak = m_prevPeaks[c][peak];
-                    int peakCh = c;
-                    if (inRange(f, g->channelLock)) {
-                        int other = m_greatestChannel[i];
-                        if (other != c &&
-                            inRange(f, guidance[other]->channelLock)) {
-                            int otherPeak = m_currentPeaks[other][i];
-                            int otherPrevPeak = m_prevPeaks[other][otherPeak];
-                            if (otherPrevPeak == prevPeak) {
-                                peakCh = other;
+                    nextBandBin = highest + 1;
+                }
+            };
+            updateBandBin();
+
+            if (inhop == outhop) {
+                v_copy(phOut + lowest, unl + lowest, highest - lowest + 1);
+                continue;
+            }
+
+            // Iterate per phase-lock band so beta is constant across each inner loop
+            int bandStart = lowest;
+            for (int band = 0; band < g->phaseLockBandCount && bandStart <= highest; ++band) {
+                int bandEnd = highest;
+                if (band + 1 < g->phaseLockBandCount) {
+                    process_t f1 = g->phaseLockBands[band].f1;
+                    int b = static_cast<int>(std::floor(f1 * freqToBin)) + 1;
+                    while (b > lowest && process_t(b - 1) * binToFreq > f1) --b;
+                    while (b <= highest && process_t(b) * binToFreq <= f1) ++b;
+                    bandEnd = std::min(highest, b - 1);
+                }
+                if (bandEnd < bandStart) continue;
+
+                const process_t beta = process_t(g->phaseLockBands[band].beta);
+                const uint16_t *const curPeaksC = m_currentPeaks[c];
+                const uint16_t *const prevPeaksC = m_prevPeaks[c];
+
+                for (int i = bandStart; i <= bandEnd; ++i) {
+                    process_t ph;
+                    if ((i >= pr0 && i <= pr1) || (i >= k0 && i <= k1) ||
+                        (i >= prOther0 && i <= prOther1)) {
+                        ph = phIn[i];
+                    } else if (i >= hu0 && i <= hu1) {
+                        ph = unl[i];
+                    } else {
+                        int peak = curPeaksC[i];
+                        int prevPeak = prevPeaksC[peak];
+                        int peakCh = c;
+                        if (i >= cl0 && i <= cl1) {
+                            int other = m_greatestChannel[i];
+                            bool otherLocked = (other != c) &&
+                                ((channels == 2) ? (i >= clOther0 && i <= clOther1)
+                                                 : inRange(process_t(i) * binToFreq,
+                                                           guidance[other]->channelLock));
+                            if (otherLocked) {
+                                int otherPeak = m_currentPeaks[other][i];
+                                int otherPrevPeak = m_prevPeaks[other][otherPeak];
+                                if (otherPrevPeak == prevPeak) {
+                                    peakCh = other;
+                                }
                             }
                         }
+                        process_t peakAdvance =
+                            m_unlocked[peakCh][peak] - m_prevOutPhase[peakCh][peak];
+                        process_t peakNew =
+                            m_prevOutPhase[peakCh][prevPeak] + peakAdvance;
+                        process_t diff =
+                            process_t(phIn[i]) - process_t(phase[peakCh][peak]);
+                        ph = peakNew + beta * diff;
                     }
-                    process_t peakAdvance =
-                        m_unlocked[peakCh][peak] - m_prevOutPhase[peakCh][peak];
-                    process_t peakNew =
-                        m_prevOutPhase[peakCh][prevPeak] + peakAdvance;
-                    process_t diff =
-                        process_t(phase[c][i]) - process_t(phase[peakCh][peak]);
-                    process_t beta =
-                        process_t(g->phaseLockBands[phaseLockBand].beta);
-                    ph = peakNew + beta * diff;
+                    phOut[i] = ph;
                 }
-                outPhase[c][i] = princarg(ph);
+                bandStart = bandEnd + 1;
             }
         }
-                
+
+        // Fused AVX2 princarg(outPhase) + copy to m_prevOutPhase
         for (int c = 0; c < channels; ++c) {
-            for (int i = lowest; i <= highest; ++i) {
-                m_prevInPhase[c][i] = phase[c][i];
+            process_t *const phOut = outPhase[c];
+            process_t *const prevOut = m_prevOutPhase[c];
+            int i = lowest;
+#ifdef __AVX2__
+            // Vectorized unlocked phase advance: princarg(x) = (x + pi) - 2*pi*floor((x + pi) / 2*pi) - pi
+            if (sizeof(process_t) == sizeof(double)) {
+                const __m256d vPi = _mm256_set1_pd(3.14159265358979323846);
+                const __m256d vTwoPi = _mm256_set1_pd(6.28318530717958647692);
+                const __m256d vNegInvTwoPi = _mm256_set1_pd(-0.15915494309189533577);
+                double *pOut = reinterpret_cast<double *>(phOut);
+                double *pPrev = reinterpret_cast<double *>(prevOut);
+                for (; i + 4 <= highest + 1; i += 4) {
+                    __m256d a = _mm256_loadu_pd(pOut + i);
+                    __m256d x = _mm256_add_pd(a, vPi);
+                    __m256d k = _mm256_floor_pd(_mm256_mul_pd(x, vNegInvTwoPi));
+                    __m256d w = _mm256_add_pd(_mm256_fmadd_pd(vTwoPi, k, x), vPi);
+                    _mm256_storeu_pd(pOut + i, w);
+                    _mm256_storeu_pd(pPrev + i, w);
+                }
+            } else if (sizeof(process_t) == sizeof(float)) {
+                const __m256 vPi = _mm256_set1_ps(3.14159265358979323846f);
+                const __m256 vTwoPi = _mm256_set1_ps(6.28318530717958647692f);
+                const __m256 vNegInvTwoPi = _mm256_set1_ps(-0.15915494309189533577f);
+                float *pOut = reinterpret_cast<float *>(phOut);
+                float *pPrev = reinterpret_cast<float *>(prevOut);
+                for (; i + 8 <= highest + 1; i += 8) {
+                    __m256 a = _mm256_loadu_ps(pOut + i);
+                    __m256 x = _mm256_add_ps(a, vPi);
+                    __m256 k = _mm256_floor_ps(_mm256_mul_ps(x, vNegInvTwoPi));
+                    __m256 w = _mm256_add_ps(_mm256_fmadd_ps(vTwoPi, k, x), vPi);
+                    _mm256_storeu_ps(pOut + i, w);
+                    _mm256_storeu_ps(pPrev + i, w);
+                }
             }
-            for (int i = lowest; i <= highest; ++i) {
-                m_prevOutPhase[c][i] = outPhase[c][i];
+#endif
+            for (; i <= highest; ++i) {
+                process_t w = princarg(phOut[i]);
+                phOut[i] = w;
+                prevOut[i] = w;
             }
         }
     }
