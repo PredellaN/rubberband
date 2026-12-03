@@ -30,6 +30,7 @@
 #include "../common/mathmisc.h"
 #include "../common/Profiler.h"
 
+#include <cstdint>
 #include <sstream>
 #include <functional>
 
@@ -57,9 +58,9 @@ public:
         m_peakPicker(m_binCount),
         m_reported(false) {
         int ch = m_parameters.channels;
-        m_currentPeaks = allocate_and_zero_channels<int>(ch, m_binCount);
-        m_prevPeaks = allocate_and_zero_channels<int>(ch, m_binCount);
-        m_greatestChannel = allocate_and_zero<int>(m_binCount);
+        m_currentPeaks = allocate_and_zero_channels<uint16_t>(ch, m_binCount);
+        m_prevPeaks = allocate_and_zero_channels<uint16_t>(ch, m_binCount);
+        m_greatestChannel = allocate_and_zero<uint8_t>(m_binCount);
         m_prevInPhase = allocate_and_zero_channels<process_t>(ch, m_binCount);
         m_prevOutPhase = allocate_and_zero_channels<process_t>(ch, m_binCount);
         m_unlocked = allocate_and_zero_channels<process_t>(ch, m_binCount);
@@ -133,8 +134,9 @@ public:
         }
         
         for (int c = 0; c < channels; ++c) {
+            uint16_t *const curPeaks = m_currentPeaks[c];
             for (int i = lowest; i <= highest; ++i) {
-                m_currentPeaks[c][i] = i;
+                curPeaks[i] = static_cast<uint16_t>(i);
             }
             for (int i = 0; i < guidance[c]->phaseLockBandCount; ++i) {
                 const auto &band = guidance[c]->phaseLockBands[i];
@@ -252,10 +254,11 @@ protected:
     Parameters m_parameters;
     Log m_log;
     int m_binCount;
-    Peak<process_t> m_peakPicker;
-    int **m_currentPeaks;
-    int **m_prevPeaks;
-    int *m_greatestChannel;
+    // Compact uint16_t/uint8_t tables halve cache footprint during peak-locked advance
+    Peak<process_t, std::greater<process_t>, uint16_t> m_peakPicker;
+    uint16_t **m_currentPeaks;
+    uint16_t **m_prevPeaks;
+    uint8_t *m_greatestChannel;
     process_t **m_prevInPhase;
     process_t **m_prevOutPhase;
     process_t **m_unlocked;

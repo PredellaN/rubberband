@@ -24,12 +24,13 @@
 #ifndef RUBBERBAND_PEAK_H
 #define RUBBERBAND_PEAK_H
 
+#include <cstdint>
 #include <vector>
 
 namespace RubberBand
 {
 
-template <typename T, typename GreaterThan = std::greater<T>>
+template <typename T, typename GreaterThan = std::greater<T>, typename IdxT = int>
 class Peak
 {
 public:
@@ -50,8 +51,8 @@ public:
     */
     void findNearestAndNextPeaks(const T *v,
                                  int p,
-                                 int *nearest,
-                                 int *next = nullptr)
+                                 IdxT *nearest,
+                                 IdxT *next = nullptr)
     {
         findNearestAndNextPeaks(v, 0, m_n, p, nearest, next);
     }
@@ -66,30 +67,62 @@ public:
                                  int rangeStart,
                                  int rangeCount,
                                  int p,
-                                 int *nearest,
-                                 int *next = nullptr)
+                                 IdxT *nearest,
+                                 IdxT *next = nullptr)
     {
         int nPeaks = 0;
         int n = rangeStart + rangeCount;
         GreaterThan greater;
 
-        for (int i = rangeStart; i < n; ++i) {
-            T x = v[i];
-            bool good = true;
-            for (int k = i - p; k <= i + p; ++k) {
-                if (k < rangeStart || k == i) continue;
-                if (k >= n) break;
-                if (k < i && !greater(x, v[k])) {
-                    good = false;
-                    break;
-                }
-                if (k > i && greater(v[k], x)) {
-                    good = false;
-                    break;
+        if (p == 1 && rangeCount >= 2) {
+            // Specialized p==1 fast path: checks immediate neighbors and skips i+1 after a peak
+            const T *const R__ vp = v;
+            int i = rangeStart;
+            if (!greater(vp[i + 1], vp[i])) {
+                m_locations[nPeaks++] = static_cast<uint16_t>(i);
+                i += 2;
+            } else {
+                ++i;
+            }
+            while (i + 1 < n) {
+                if (greater(vp[i], vp[i - 1]) && !greater(vp[i + 1], vp[i])) {
+                    m_locations[nPeaks++] = static_cast<uint16_t>(i);
+                    i += 2;
+                } else {
+                    ++i;
                 }
             }
-            if (good) {
-                m_locations[nPeaks++] = i;
+            if (i < n && greater(vp[i], vp[i - 1])) {
+                m_locations[nPeaks++] = static_cast<uint16_t>(i);
+            }
+        } else {
+            for (int i = rangeStart; i < n; ) {
+                T x = v[i];
+                // Quick reject using immediate neighbors before scanning +/-p window
+                if ((i > rangeStart && !greater(x, v[i - 1])) ||
+                    (i + 1 < n && greater(v[i + 1], x))) {
+                    ++i;
+                    continue;
+                }
+                bool good = true;
+                for (int k = i - p; k <= i + p; ++k) {
+                    if (k < rangeStart || k == i) continue;
+                    if (k >= n) break;
+                    if (k < i && !greater(x, v[k])) {
+                        good = false;
+                        break;
+                    }
+                    if (k > i && greater(v[k], x)) {
+                        good = false;
+                        break;
+                    }
+                }
+                if (good) {
+                    m_locations[nPeaks++] = static_cast<uint16_t>(i);
+                    i += p + 1; // No other peak can exist within [i+1 .. i+p]
+                } else {
+                    ++i;
+                }
             }
         }
 
@@ -128,7 +161,8 @@ public:
 
 protected:
     int m_n;
-    std::vector<int> m_locations;
+    // uint16_t halves cache footprint (FFT bin counts fit in 16 bits)
+    std::vector<uint16_t> m_locations;
 };
 
 
