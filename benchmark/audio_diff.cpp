@@ -95,6 +95,8 @@ struct Bucket {
     double refPeak;
     double diffRmsDb;
     double diffMaxDb;
+    double envDiffDb;
+    double barkLsdDb;
 };
 
 } // namespace
@@ -167,10 +169,165 @@ int main(int argc, char **argv) {
         return a.diffRmsDb > b.diffRmsDb;
     });
 
-    // Spectral error across 4 bands using 2048-pt Hann-windowed FFT on 40 frames
-    const size_t fftN = 2048;
-    const size_t nFramesSpec = 40;
+    // Envelope-based lag alignment (5 ms frames, search +/-100 ms) + dynamics correlation
+    const size_t envHop = std::max<size_t>(1, ref.sampleRate / 200); // 5 ms
+    const size_t nEnv = frames / envHop;
+    std::vector<double> envRef(nEnv, 0.0), envTgt(nEnv, 0.0);
+    for (size_t e = 0; e < nEnv; ++e) {
+        double sr = 0.0, st = 0.0;
+        const size_t f0 = e * envHop;
+        for (size_t i = 0; i < envHop; ++i) {
+            const size_t idx = (f0 + i) * ch;
+            double rm = 0.0, tm = 0.0;
+            for (size_t c = 0; c < ch; ++c) {
+                rm += ref.samples[idx + c];
+                tm += tgt.samples[idx + c];
+            }
+            rm /= ch;
+            tm /= ch;
+            sr += rm * rm;
+            st += tm * tm;
+        }
+        envRef[e] = std::sqrt(sr / envHop);
+        envTgt[e] = std::sqrt(st / envHop);
+    }
+
+    const int maxLagEnv = 20; // +/-100 ms at 5 ms/frame
+    int bestLagEnv = 0;
+    double bestEnvCorr = -1.0;
+    for (int lag = -maxLagEnv; lag <= maxLagEnv; ++lag) {
+        size_t s0 = (lag < 0) ? static_cast<size_t>(-lag) : 0;
+        size_t s1 = (lag > 0) ? (nEnv > static_cast<size_t>(lag) ? nEnv - lag : 0) : nEnv;
+        if (s1 <= s0 + 10) continue;
+        double mR = 0.0, mT = 0.0;
+        size_t cnt = s1 - s0;
+        for (size_t i = s0; i < s1; ++i) {
+            mR += envRef[i];
+            mT += envTgt[i + lag];
+        }
+        mR /= cnt;
+        mT /= cnt;
+        double num = 0.0, dR = 0.0, dT = 0.0;
+        for (size_t i = s0; i < s1; ++i) {
+            double xr = envRef[i] - mR;
+            double xt = envTgt[i + lag] - mT;
+            num += xr * xt;
+            dR += xr * xr;
+            dT += xt * xt;
+        }
+        double corr = (dR > 0.0 && dT > 0.0) ? (num / std::sqrt(dR * dT)) : 0.0;
+        if (corr > bestEnvCorr) {
+            bestEnvCorr = corr;
+            bestLagEnv = lag;
+        }
+    }
+
+    double envDiffDb2 = 0.0;
+    size_t envDiffCnt = 0;
+    {
+        size_t s0 = (bestLagEnv < 0) ? static_cast<size_t>(-bestLagEnv) : 0;
+        size_t s1 = (bestLagEnv > 0) ? (nEnv > static_cast<size_t>(bestLagEnv) ? nEnv - bestLagEnv : 0) : nEnv;
+        for (size_t i = s0; i < s1; ++i) {
+            double rDb = toDb(envRef[i]);
+            double tDb = toDb(envTgt[i + bestLagEnv]);
+            if (rDb > -60.0) {
+                double d = tDb - rDb;
+                envDiffDb2 += d * d;
+                ++envDiffCnt;
+            }
+        }
+    }
+    const double envDiffDb = std::sqrt(envDiffDb2 / std::max<size_t>(envDiffCnt, 1));
+    const double envLagMs = static_cast<double>(bestLagEnv) * (1000.0 * envHop / ref.sampleRate);
+    const int64_t sampleLag = static_cast<int64_t>(bestLagEnv) * static_cast<int64_t>(envHop);
+
+    // Populate per-bucket aligned envelope diff (dB) and Bark LSD (dB)
+    const size_t bucketFftN = 1024;
     const double pi = 3.14159265358979323846;
+    const double barkEdges[25] = {
+        20, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720,
+        2000, 2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 12000, 15500
+    };
+    std::vector<double> bHann(bucketFftN);
+    for (size_t i = 0; i < bucketFftN; ++i) {
+        bHann[i] = 0.5 * (1.0 - std::cos(2.0 * pi * i / (bucketFftN - 1)));
+    }
+    std::vector<std::complex<double>> bfRef(bucketFftN), bfTgt(bucketFftN);
+    for (size_t b = 0; b < buckets.size(); ++b) {
+        size_t f0 = b * framesPerBucket;
+        size_t f1 = (b + 1 == numBuckets) ? frames : std::min(frames, f0 + framesPerBucket);
+        size_t e0 = f0 / envHop;
+        size_t e1 = std::min(nEnv, f1 / envHop);
+        double ed2 = 0.0;
+        size_t edCnt = 0;
+        for (size_t e = e0; e < e1; ++e) {
+            int64_t te = static_cast<int64_t>(e) + bestLagEnv;
+            if (te < 0 || te >= static_cast<int64_t>(nEnv)) continue;
+            double rDb = toDb(envRef[e]);
+            if (rDb > -60.0) {
+                double d = toDb(envTgt[te]) - rDb;
+                ed2 += d * d;
+                ++edCnt;
+            }
+        }
+        buckets[b].envDiffDb = edCnt > 0 ? std::sqrt(ed2 / edCnt) : 0.0;
+
+        double lsd2 = 0.0;
+        size_t lsdCnt = 0;
+        size_t midF = f0 + (f1 - f0) / 2;
+        int64_t tgtMidF = static_cast<int64_t>(midF) + sampleLag;
+        if (midF + bucketFftN <= frames && tgtMidF >= 0 &&
+            static_cast<size_t>(tgtMidF) + bucketFftN <= frames) {
+            double frameE = 0.0;
+            for (size_t i = 0; i < bucketFftN; ++i) {
+                size_t idxR = (midF + i) * ch;
+                size_t idxT = (static_cast<size_t>(tgtMidF) + i) * ch;
+                double rm = 0.0, tm = 0.0;
+                for (size_t c = 0; c < ch; ++c) {
+                    rm += ref.samples[idxR + c];
+                    tm += tgt.samples[idxT + c];
+                }
+                rm /= ch; tm /= ch;
+                frameE += rm * rm;
+                bfRef[i] = std::complex<double>(rm * bHann[i], 0.0);
+                bfTgt[i] = std::complex<double>(tm * bHann[i], 0.0);
+            }
+            if (toDb(std::sqrt(frameE / bucketFftN)) > -60.0) {
+                fftInPlace(bfRef);
+                fftInPlace(bfTgt);
+                double barkR[24] = {}, barkT[24] = {};
+                for (size_t k = 1; k <= bucketFftN / 2; ++k) {
+                    double freq = static_cast<double>(k) * ref.sampleRate / bucketFftN;
+                    double mr = std::abs(bfRef[k]);
+                    double mt = std::abs(bfTgt[k]);
+                    for (int bk = 0; bk < 24; ++bk) {
+                        if (freq >= barkEdges[bk] && freq < barkEdges[bk + 1]) {
+                            barkR[bk] += mr * mr;
+                            barkT[bk] += mt * mt;
+                            break;
+                        }
+                    }
+                }
+                for (int bk = 0; bk < 24; ++bk) {
+                    double dbR = 10.0 * std::log10(std::max(barkR[bk] / bucketFftN, 1e-12));
+                    double dbT = 10.0 * std::log10(std::max(barkT[bk] / bucketFftN, 1e-12));
+                    double d = dbT - dbR;
+                    lsd2 += d * d;
+                    ++lsdCnt;
+                }
+            }
+        }
+        buckets[b].barkLsdDb = lsdCnt > 0 ? std::sqrt(lsd2 / lsdCnt) : 0.0;
+    }
+
+    std::vector<Bucket> sortedPerceptual = buckets;
+    std::sort(sortedPerceptual.begin(), sortedPerceptual.end(), [](const Bucket &a, const Bucket &b) {
+        return a.barkLsdDb > b.barkLsdDb;
+    });
+
+    // Spectral error across 4 bands + 24-band Bark Log-Spectral Distance (LSD) on 120 aligned frames
+    const size_t fftN = 2048;
+    const size_t nFramesSpec = 120;
     std::vector<double> hann(fftN);
     for (size_t i = 0; i < fftN; ++i) {
         hann[i] = 0.5 * (1.0 - std::cos(2.0 * pi * i / (fftN - 1)));
@@ -189,24 +346,38 @@ int main(int argc, char **argv) {
         {"High (4-20 kHz)", 4000.0, 20000.0, 0.0, 0.0}
     };
 
-    if (frames > fftN) {
+    // 24 Bark critical-band edges (Hz)
+    double lsdSum2 = 0.0;
+    size_t lsdCount = 0;
+    double specNum = 0.0, specDenR = 0.0, specDenT = 0.0;
+
+    if (frames > fftN + static_cast<size_t>(std::abs(sampleLag))) {
+        const size_t minStart = (sampleLag < 0) ? static_cast<size_t>(-sampleLag) : 0;
+        const size_t maxStart = frames - fftN - (sampleLag > 0 ? static_cast<size_t>(sampleLag) : 0);
         std::vector<std::complex<double>> fRef(fftN), fTgt(fftN);
         for (size_t s = 0; s < nFramesSpec; ++s) {
-            size_t startF = (s * (frames - fftN)) / std::max<size_t>(1, nFramesSpec - 1);
+            size_t startF = minStart + (s * (maxStart - minStart)) / std::max<size_t>(1, nFramesSpec - 1);
+            size_t tgtStartF = static_cast<size_t>(static_cast<int64_t>(startF) + sampleLag);
+            double frameE = 0.0;
             for (size_t i = 0; i < fftN; ++i) {
-                size_t idx = (startF + i) * ch;
+                size_t idxR = (startF + i) * ch;
+                size_t idxT = (tgtStartF + i) * ch;
                 double rMono = 0.0, tMono = 0.0;
                 for (size_t c = 0; c < ch; ++c) {
-                    rMono += ref.samples[idx + c];
-                    tMono += tgt.samples[idx + c];
+                    rMono += ref.samples[idxR + c];
+                    tMono += tgt.samples[idxT + c];
                 }
                 rMono /= ch;
                 tMono /= ch;
+                frameE += rMono * rMono;
                 fRef[i] = std::complex<double>(rMono * hann[i], 0.0);
                 fTgt[i] = std::complex<double>(tMono * hann[i], 0.0);
             }
+            if (toDb(std::sqrt(frameE / fftN)) < -60.0) continue; // skip silence
             fftInPlace(fRef);
             fftInPlace(fTgt);
+
+            double barkR[24] = {}, barkT[24] = {};
             for (size_t k = 1; k <= fftN / 2; ++k) {
                 double freq = static_cast<double>(k) * ref.sampleRate / fftN;
                 double mr = std::abs(fRef[k]);
@@ -219,9 +390,30 @@ int main(int argc, char **argv) {
                         break;
                     }
                 }
+                for (int b = 0; b < 24; ++b) {
+                    if (freq >= barkEdges[b] && freq < barkEdges[b + 1]) {
+                        barkR[b] += mr * mr;
+                        barkT[b] += mt * mt;
+                        break;
+                    }
+                }
+            }
+            for (int b = 0; b < 24; ++b) {
+                double dbR = 10.0 * std::log10(std::max(barkR[b] / fftN, 1e-12));
+                double dbT = 10.0 * std::log10(std::max(barkT[b] / fftN, 1e-12));
+                double d = dbT - dbR;
+                lsdSum2 += d * d;
+                ++lsdCount;
+                specNum += dbR * dbT;
+                specDenR += dbR * dbR;
+                specDenT += dbT * dbT;
             }
         }
     }
+    const double barkLsdDb = std::sqrt(lsdSum2 / std::max<size_t>(lsdCount, 1));
+    const double specCorr = (specDenR > 0.0 && specDenT > 0.0)
+        ? (specNum / std::sqrt(specDenR * specDenT))
+        : 1.0;
 
     std::cout << std::fixed << std::setprecision(4)
               << "{\n"
@@ -231,6 +423,11 @@ int main(int argc, char **argv) {
               << "  \"ref_rms_db\": " << toDb(refRms) << ",\n"
               << "  \"rms_diff_db\": " << toDb(diffRms) << ",\n"
               << "  \"max_abs_diff_db\": " << toDb(maxAbsDiff) << ",\n"
+              << "  \"bark_lsd_db\": " << barkLsdDb << ",\n"
+              << "  \"spectral_corr\": " << specCorr << ",\n"
+              << "  \"env_corr\": " << bestEnvCorr << ",\n"
+              << "  \"env_diff_db\": " << envDiffDb << ",\n"
+              << "  \"env_lag_ms\": " << envLagMs << ",\n"
               << "  \"bands\": [\n";
     for (size_t i = 0; i < bands.size(); ++i) {
         double bandErrDb = (bands[i].ref2 > 0.0 && bands[i].diff2 > 0.0)
@@ -249,10 +446,20 @@ int main(int argc, char **argv) {
                   << (i + 1 < topN ? "," : "") << "\n";
     }
     std::cout << "  ],\n"
+              << "  \"top_perceptual_peaks\": [\n";
+    size_t topNP = std::min<size_t>(10, sortedPerceptual.size());
+    for (size_t i = 0; i < topNP; ++i) {
+        std::cout << "    {\"t_s\": " << sortedPerceptual[i].tSec
+                  << ", \"bark_lsd_db\": " << sortedPerceptual[i].barkLsdDb
+                  << ", \"env_diff_db\": " << sortedPerceptual[i].envDiffDb << "}"
+                  << (i + 1 < topNP ? "," : "") << "\n";
+    }
+    std::cout << "  ],\n"
               << "  \"buckets\": [\n";
     for (size_t i = 0; i < buckets.size(); ++i) {
         std::cout << "    [" << buckets[i].tSec << ", " << buckets[i].refPeak
-                  << ", " << buckets[i].diffRmsDb << ", " << buckets[i].diffMaxDb << "]"
+                  << ", " << buckets[i].diffRmsDb << ", " << buckets[i].diffMaxDb
+                  << ", " << buckets[i].envDiffDb << ", " << buckets[i].barkLsdDb << "]"
                   << (i + 1 < buckets.size() ? "," : "") << "\n";
     }
     std::cout << "  ]\n}\n";

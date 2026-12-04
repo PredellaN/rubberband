@@ -159,36 +159,74 @@ function fmtTime(sec) {{
   return `${{String(m).padStart(2,'0')}}:${{s}}`;
 }}
 
+// Smooth red (#f87171) -> amber (#f59e0b) -> green (#34d399) color ramp for t in [0, 1]
+function scoreColor(t) {{
+  const c = Math.max(0, Math.min(1, t));
+  let r, g, b;
+  if (c < 0.5) {{
+    const k = c * 2;
+    r = Math.round(248 + (245 - 248) * k);
+    g = Math.round(113 + (158 - 113) * k);
+    b = Math.round(113 + (11 - 113) * k);
+  }} else {{
+    const k = (c - 0.5) * 2;
+    r = Math.round(245 + (52 - 245) * k);
+    g = Math.round(158 + (211 - 158) * k);
+    b = Math.round(11 + (153 - 11) * k);
+  }}
+  return `rgb(${{r}},${{g}},${{b}})`;
+}}
+const lsdScore = (v) => 1 - (v - 0.5) / 5.5;    // <=0.5 dB (green) -> 6.0+ dB (red)
+const corrScore = (v) => (v - 0.90) / 0.10;     // <=0.90 (red) -> 1.00 (green)
+const snrScore = (v) => (v - 0) / 60;         // 0 dB (red) -> 60+ dB (green)
+const rmsScore = (v) => (-v - 10) / 70;       // -10 dBFS (red) -> -80+ dBFS (green)
+const maxDiffScore = (v) => (-v - 0) / 60;    // 0 dBFS (red) -> -60+ dBFS (green)
+const cpuScore = (v) => 1 - (v - 1.5) / 10;   // <=1.5% (green) -> 11.5%+ (red)
+const spdScore = (v) => (v - 0.8) / 2.2;      // <=0.8x (red) -> 3.0x+ (green)
+
 function tagFor(lvl) {{
-  if (lvl === 'bench-baseline') return '<span class="tag t-base">bench-baseline</span>';
-  if (lvl === 'opt-risk-0') return '<span class="tag t-r0">opt-risk-0</span>';
-  return '<span class="tag t-r1">opt-risk-0-1</span>';
+  if (lvl === 'bench-baseline' || lvl === 'upstream/default' || lvl === 'r3') return `<span class="tag t-base">${{lvl}}</span>`;
+  if (lvl === 'opt-risk-0' || lvl === 'r3-short' || lvl === 'default') return `<span class="tag t-r0">${{lvl}}</span>`;
+  return `<span class="tag t-r1">${{lvl}}</span>`;
 }}
 
-const baselineRow = DATA.perf.find(r => r.level === 'upstream/default' || r.level === 'bench-baseline') || DATA.perf[0];
+const baselineRow = DATA.perf.find(r => r.level === 'upstream/default' || r.level === 'bench-baseline' || r.level === 'r3') || DATA.perf[0];
 const activeRows = DATA.perf.filter(r => r.level !== baselineRow.level);
 const activeLabel = activeRows.length ? activeRows[0].level : 'active';
 const r0_256 = activeRows.find(r => r.buf === 256) || activeRows[0] || baselineRow;
 const r0_512 = activeRows.find(r => r.buf === 512) || activeRows[activeRows.length - 1] || baselineRow;
+const hasPerceptual = typeof DATA.diff0.bark_lsd_db === 'number';
 document.getElementById('kpis').innerHTML = `
   <div class="card">
     <div class="kpi-label">${{activeLabel}} Speedup (256 buf)</div>
-    <div class="kpi-val" style="color:var(--accent)">${{r0_256.speedup.toFixed(2)}}x</div>
+    <div class="kpi-val" style="color:${{scoreColor(spdScore(r0_256.speedup))}}">${{r0_256.speedup.toFixed(2)}}x</div>
     <div class="kpi-sub">${{r0_256.avg_cpu_pct.toFixed(2)}}% CPU &bull; ${{r0_256.rtf.toFixed(1)}}x RTF</div>
   </div>
   <div class="card">
     <div class="kpi-label">${{activeLabel}} Speedup (512 buf)</div>
-    <div class="kpi-val" style="color:var(--amber)">${{r0_512.speedup.toFixed(2)}}x</div>
+    <div class="kpi-val" style="color:${{scoreColor(spdScore(r0_512.speedup))}}">${{r0_512.speedup.toFixed(2)}}x</div>
     <div class="kpi-sub">${{r0_512.avg_cpu_pct.toFixed(2)}}% CPU &bull; ${{r0_512.rtf.toFixed(1)}}x RTF</div>
   </div>
+  ${{hasPerceptual ? `
+  <div class="card">
+    <div class="kpi-label">Bark Log-Spectral Dist</div>
+    <div class="kpi-val" style="color:${{scoreColor(lsdScore(DATA.diff0.bark_lsd_db))}}">${{DATA.diff0.bark_lsd_db.toFixed(2)}} dB</div>
+    <div class="kpi-sub" style="color:${{scoreColor(corrScore(DATA.diff0.spectral_corr))}}">Spectral Corr: ${{DATA.diff0.spectral_corr.toFixed(4)}}</div>
+  </div>
+  <div class="card">
+    <div class="kpi-label">Envelope Corr (5 ms)</div>
+    <div class="kpi-val" style="color:${{scoreColor(corrScore(DATA.diff0.env_corr))}}">${{DATA.diff0.env_corr.toFixed(4)}}</div>
+    <div class="kpi-sub" style="color:${{scoreColor(lsdScore(DATA.diff0.env_diff_db))}}">Env Diff: ${{DATA.diff0.env_diff_db.toFixed(2)}} dB (lag ${{DATA.diff0.env_lag_ms.toFixed(1)}} ms)</div>
+  </div>
+  ` : ''}}
   <div class="card">
     <div class="kpi-label">${{activeLabel}} Audio SNR</div>
-    <div class="kpi-val" style="color:var(--green)">${{DATA.diff0.snr_db.toFixed(1)}} dB</div>
-    <div class="kpi-sub">RMS Diff: ${{DATA.diff0.rms_diff_db.toFixed(1)}} dBFS</div>
+    <div class="kpi-val" style="color:${{scoreColor(snrScore(DATA.diff0.snr_db))}}">${{DATA.diff0.snr_db.toFixed(1)}} dB</div>
+    <div class="kpi-sub" style="color:${{scoreColor(rmsScore(DATA.diff0.rms_diff_db))}}">RMS Diff: ${{DATA.diff0.rms_diff_db.toFixed(1)}} dBFS</div>
   </div>
   <div class="card">
     <div class="kpi-label">Max Abs Diff</div>
-    <div class="kpi-val" style="color:var(--green)">${{DATA.diff0.max_abs_diff_db.toFixed(1)}} dBFS</div>
+    <div class="kpi-val" style="color:${{scoreColor(maxDiffScore(DATA.diff0.max_abs_diff_db))}}">${{DATA.diff0.max_abs_diff_db.toFixed(1)}} dBFS</div>
     <div class="kpi-sub">vs. ${{baselineRow.level}}</div>
   </div>
 `;
@@ -196,52 +234,88 @@ document.getElementById('kpis').innerHTML = `
 // Perf table
 const perfBody = document.querySelector('#perf-table tbody');
 for (const r of DATA.perf) {{
+  const missColor = r.misses === 0 ? '#34d399' : '#f87171';
+  const maxRatio = r.cb_max_ms / (r.budget_ms || 10.67);
+  const maxColor = scoreColor(1 - maxRatio);
   perfBody.innerHTML += `<tr>
     <td>${{tagFor(r.level)}}</td>
     <td>${{r.buf}}</td>
-    <td>${{r.avg_cpu_pct.toFixed(2)}}%</td>
+    <td style="color:${{scoreColor(cpuScore(r.avg_cpu_pct))}}">${{r.avg_cpu_pct.toFixed(2)}}%</td>
     <td>${{r.rtf.toFixed(2)}}x</td>
-    <td><b>${{r.speedup.toFixed(2)}}x</b></td>
+    <td style="color:${{scoreColor(spdScore(r.speedup))}}"><b>${{r.speedup.toFixed(2)}}x</b></td>
     <td>${{r.cb_p50_ms.toFixed(2)}} ms</td>
     <td>${{r.cb_p95_ms.toFixed(2)}} ms</td>
-    <td>${{r.cb_max_ms.toFixed(2)}} ms</td>
+    <td style="color:${{maxColor}}">${{r.cb_max_ms.toFixed(2)}} ms</td>
     <td>${{(r.max_rss_mb || 0).toFixed(1)}} MB</td>
-    <td>${{r.misses}}/${{r.callbacks}}</td>
+    <td style="color:${{missColor}}">${{r.misses}}/${{r.callbacks}}</td>
   </tr>`;
 }}
 
 // Quality table
 const qualBody = document.querySelector('#qual-table tbody');
-for (const [lvl, d] of [['opt-risk-0', DATA.diff0], ['opt-risk-0-1', DATA.diff01]]) {{
+const qualEntries = DATA.single ? [[activeLabel, DATA.diff0]] : [['opt-risk-0', DATA.diff0], ['opt-risk-0-1', DATA.diff01]];
+for (const [lvl, d] of qualEntries) {{
   qualBody.innerHTML += `<tr>
     <td>${{tagFor(lvl)}}</td>
-    <td>${{d.snr_db.toFixed(2)}} dB</td>
-    <td>${{d.rms_diff_db.toFixed(2)}} dBFS</td>
-    <td>${{d.max_abs_diff_db.toFixed(2)}} dBFS</td>
+    <td style="color:${{scoreColor(snrScore(d.snr_db))}};font-weight:600">${{d.snr_db.toFixed(2)}} dB</td>
+    <td style="color:${{scoreColor(rmsScore(d.rms_diff_db))}};font-weight:600">${{d.rms_diff_db.toFixed(2)}} dBFS</td>
+    <td style="color:${{scoreColor(maxDiffScore(d.max_abs_diff_db))}};font-weight:600">${{d.max_abs_diff_db.toFixed(2)}} dBFS</td>
   </tr>`;
 }}
 
 // Spectral bands
+const bandHead = document.querySelector('#band-table thead tr');
+if (DATA.single) {{
+  bandHead.innerHTML = `<th>Frequency Band</th><th>${{activeLabel}} vs. ${{baselineRow.level}}</th>`;
+}}
 const bandBody = document.querySelector('#band-table tbody');
 for (let i = 0; i < DATA.diff0.bands.length; i++) {{
   const b0 = DATA.diff0.bands[i];
   const b1 = DATA.diff01.bands[i];
-  bandBody.innerHTML += `<tr>
-    <td>${{b0.name}}</td>
-    <td>${{b0.rel_err_db.toFixed(2)}} dB</td>
-    <td>${{b1.rel_err_db.toFixed(2)}} dB</td>
-  </tr>`;
+  bandBody.innerHTML += DATA.single
+    ? `<tr><td>${{b0.name}}</td><td style="color:${{scoreColor(rmsScore(b0.rel_err_db))}};font-weight:600">${{b0.rel_err_db.toFixed(2)}} dB</td></tr>`
+    : `<tr><td>${{b0.name}}</td><td style="color:${{scoreColor(rmsScore(b0.rel_err_db))}};font-weight:600">${{b0.rel_err_db.toFixed(2)}} dB</td><td style="color:${{scoreColor(rmsScore(b1.rel_err_db))}};font-weight:600">${{b1.rel_err_db.toFixed(2)}} dB</td></tr>`;
 }}
 
 // Top peaks
+const usePerceptualTimeline = DATA.single && hasPerceptual && DATA.diff0.snr_db < 15 && Array.isArray(DATA.diff0.top_perceptual_peaks);
+if (DATA.single) {{
+  const peaks01Card = document.getElementById('peaks01').closest('.card');
+  peaks01Card.style.display = 'none';
+  document.getElementById('peaks0').closest('.two-col').style.gridTemplateColumns = '1fr';
+  document.getElementById('peaks0').previousElementSibling.textContent = `${{activeLabel}} vs. ${{baselineRow.level}}` + (usePerceptualTimeline ? ' (Ranked by Bark LSD)' : '');
+  const leg = document.querySelector('.legend');
+  if (usePerceptualTimeline) {{
+    leg.innerHTML = `
+      <span><span class="dot" style="background:#64748b"></span>Baseline Waveform Peak</span>
+      <span><span class="dot" style="background:#38bdf8"></span>Bark LSD (dB, phase-invariant)</span>
+      <span><span class="dot" style="background:#f59e0b"></span>5 ms Envelope Diff (dB, lag-aligned)</span>
+      <span style="margin-left:auto">Hover over chart to inspect timestamp &amp; perceptual diff</span>`;
+  }} else {{
+    leg.innerHTML = `
+      <span><span class="dot" style="background:#64748b"></span>Baseline Waveform Peak</span>
+      <span><span class="dot" style="background:#38bdf8"></span>${{activeLabel}} Diff RMS (dBFS)</span>
+      <span style="margin-left:auto">Hover over chart to inspect timestamp &amp; dBFS error</span>`;
+  }}
+}}
+
 function fillPeaks(sel, arr) {{
   const tb = document.querySelector(sel);
   for (const p of arr) {{
-    tb.innerHTML += `<tr><td>${{fmtTime(p.t_s)}}</td><td>${{p.diff_rms_db.toFixed(2)}} dBFS</td><td>${{p.diff_max_db.toFixed(2)}} dBFS</td></tr>`;
+    tb.innerHTML += `<tr><td>${{fmtTime(p.t_s)}}</td><td style="color:${{scoreColor(rmsScore(p.diff_rms_db))}}">${{p.diff_rms_db.toFixed(2)}} dBFS</td><td style="color:${{scoreColor(maxDiffScore(p.diff_max_db))}}">${{p.diff_max_db.toFixed(2)}} dBFS</td></tr>`;
   }}
 }}
-fillPeaks('#peaks0 tbody', DATA.diff0.top_peaks);
-fillPeaks('#peaks01 tbody', DATA.diff01.top_peaks);
+if (usePerceptualTimeline) {{
+  const th = document.querySelector('#peaks0 thead tr');
+  th.innerHTML = '<th>Time</th><th>Bark LSD</th><th>5 ms Env Diff</th>';
+  const tb = document.querySelector('#peaks0 tbody');
+  for (const p of DATA.diff0.top_perceptual_peaks) {{
+    tb.innerHTML += `<tr><td>${{fmtTime(p.t_s)}}</td><td style="color:${{scoreColor(lsdScore(p.bark_lsd_db))}};font-weight:600">${{p.bark_lsd_db.toFixed(2)}} dB</td><td style="color:${{scoreColor(lsdScore(p.env_diff_db))}}">${{p.env_diff_db.toFixed(2)}} dB</td></tr>`;
+  }}
+}} else {{
+  fillPeaks('#peaks0 tbody', DATA.diff0.top_peaks);
+  if (!DATA.single) fillPeaks('#peaks01 tbody', DATA.diff01.top_peaks);
+}}
 
 // Waveform + Diff Timeline Canvas
 const canvas = document.getElementById('waveCanvas');
@@ -275,34 +349,41 @@ function drawChart(hoverIdx = -1) {{
     ctx.fillRect(padL + i * step, waveMid - h, Math.max(1, step - 0.5), h * 2);
   }}
 
-  // Diff grid (-120 dB to -20 dB)
-  const minDb = -120, maxDb = -20;
+  // Diff grid
+  const minVal = usePerceptualTimeline ? 0 : -120;
+  const maxVal = usePerceptualTimeline ? 10 : -20;
+  const ticks = usePerceptualTimeline ? [0, 2, 4, 6, 8, 10] : [-20, -40, -60, -80, -100, -120];
   ctx.font = '11px sans-serif';
   ctx.fillStyle = '#64748b';
   ctx.textAlign = 'right';
-  for (const db of [-20, -40, -60, -80, -100, -120]) {{
-    const y = diffTop + ((maxDb - db) / (maxDb - minDb)) * diffH;
+  for (const v of ticks) {{
+    const y = diffTop + ((maxVal - v) / (maxVal - minVal)) * diffH;
     ctx.strokeStyle = '#1e2433';
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-    ctx.fillText(`${{db}}dB`, padL - 6, y + 4);
+    ctx.fillText(`${{v}}dB`, padL - 6, y + 4);
   }}
 
-  function drawLine(buckets, color) {{
+  function drawLine(buckets, colIdx, color) {{
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     for (let i = 0; i < buckets.length; i++) {{
-      const db = Math.max(minDb, Math.min(maxDb, buckets[i][2]));
+      const val = Math.max(minVal, Math.min(maxVal, buckets[i][colIdx] ?? minVal));
       const x = padL + i * step + step / 2;
-      const y = diffTop + ((maxDb - db) / (maxDb - minDb)) * diffH;
+      const y = diffTop + ((maxVal - val) / (maxVal - minVal)) * diffH;
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }}
     ctx.stroke();
     ctx.lineWidth = 1;
   }}
 
-  drawLine(b0, '#38bdf8');
-  drawLine(b1, '#f59e0b');
+  if (usePerceptualTimeline) {{
+    drawLine(b0, 5, '#38bdf8'); // barkLsdDb
+    drawLine(b0, 4, '#f59e0b'); // envDiffDb
+  }} else {{
+    drawLine(b0, 2, '#38bdf8');
+    if (!DATA.single) drawLine(b1, 2, '#f59e0b');
+  }}
 
   // Time axis labels
   ctx.fillStyle = '#64748b';
@@ -338,12 +419,21 @@ canvas.addEventListener('mousemove', (e) => {{
   tooltip.style.display = 'block';
   tooltip.style.left = (e.clientX + 14) + 'px';
   tooltip.style.top = (e.clientY - 10) + 'px';
-  tooltip.innerHTML = `
+  tooltip.innerHTML = usePerceptualTimeline ? `
+    <b>Time: ${{fmtTime(d0[0])}}</b><br>
+    Waveform Peak: ${{(20*Math.log10(Math.max(d0[1],1e-6))).toFixed(1)}} dBFS<br>
+    <span style="color:#38bdf8">Bark LSD</span>: ${{(d0[5] ?? 0).toFixed(2)}} dB<br>
+    <span style="color:#f59e0b">5 ms Env Diff</span>: ${{(d0[4] ?? 0).toFixed(2)}} dB
+  ` : (DATA.single ? `
+    <b>Time: ${{fmtTime(d0[0])}}</b><br>
+    Waveform Peak: ${{(20*Math.log10(Math.max(d0[1],1e-6))).toFixed(1)}} dBFS<br>
+    <span style="color:#38bdf8">${{activeLabel}}</span>: ${{d0[2].toFixed(1)}} dBFS (max ${{d0[3].toFixed(1)}})
+  ` : `
     <b>Time: ${{fmtTime(d0[0])}}</b><br>
     Waveform Peak: ${{(20*Math.log10(Math.max(d0[1],1e-6))).toFixed(1)}} dBFS<br>
     <span style="color:#38bdf8">opt-risk-0</span>: ${{d0[2].toFixed(1)}} dBFS (max ${{d0[3].toFixed(1)}})<br>
     <span style="color:#f59e0b">opt-risk-0-1</span>: ${{d1[2].toFixed(1)}} dBFS (max ${{d1[3].toFixed(1)}})
-  `;
+  `);
 }});
 canvas.addEventListener('mouseleave', () => {{
   tooltip.style.display = 'none';
