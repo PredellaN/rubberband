@@ -2271,7 +2271,7 @@ private:
             }
             // Unpack interleaved FFTW complex output into split real/imag arrays
             const double *const BQ_R__ pk = m_fftwPacked;
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__clang__)
             #pragma GCC ivdep
 #endif
             for (int i = 0; i <= m_half; ++i) {
@@ -2317,7 +2317,7 @@ private:
         if (m_planI) {
             auto &fw = DynFFTW::instance();
             double *const BQ_R__ pk = m_fftwPacked;
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__clang__)
             #pragma GCC ivdep
 #endif
             for (int i = 0; i <= m_half; ++i) {
@@ -2416,7 +2416,7 @@ private:
                     double *const BQ_R__ ij = io + i;
                     double *const BQ_R__ rk = rj + blockEnd;
                     double *const BQ_R__ ik = ij + blockEnd;
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__clang__)
                     #pragma GCC ivdep
 #endif
                     for (int m = 0; m < blockEnd; ++m) {
@@ -2436,7 +2436,7 @@ private:
                     double *const BQ_R__ ij = io + i;
                     double *const BQ_R__ rk = rj + blockEnd;
                     double *const BQ_R__ ik = ij + blockEnd;
-#ifdef __GNUC__
+#if defined(__GNUC__) && !defined(__clang__)
                     #pragma GCC ivdep
 #endif
                     for (int m = 0; m < blockEnd; ++m) {

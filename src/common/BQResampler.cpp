@@ -663,7 +663,11 @@ BQResampler::reconstruct_stereo(state *s, float &outL, float &outR) const
         __m128 f4 = _mm_loadu_ps(flt + i);
         __m256 f8 = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(f4), shuf);
         __m256 b8 = _mm256_loadu_ps(buf + i * 2);
+#if defined(__FMA__) || defined(_MSC_VER)
         acc = _mm256_fmadd_ps(f8, b8, acc);
+#else
+        acc = _mm256_add_ps(_mm256_mul_ps(f8, b8), acc);
+#endif
     }
     __m128 lo = _mm256_castps256_ps128(acc);
     __m128 hi = _mm256_extractf128_ps(acc, 1);

@@ -98,12 +98,15 @@ public:
                     __m256d nextv = _mm256_loadu_pd(dv + i + 1);
                     __m256d gtPrev = _mm256_cmp_pd(cur, prev, _CMP_GT_OQ);
                     __m256d geNext = _mm256_cmp_pd(cur, nextv, _CMP_GE_OQ);
+                    static const uint8_t firstBit[16] = {0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0};
+                    static const uint8_t lastBit[16]  = {0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
+                    static const uint8_t popCount[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
                     int mask = _mm256_movemask_pd(_mm256_and_pd(gtPrev, geNext));
                     // Adjacent bins cannot both be p=1 peaks, so popcount(mask) is 0, 1, or 2
                     if (mask) {
-                        m_locations[nPeaks] = static_cast<uint16_t>(i + __builtin_ctz(mask));
-                        m_locations[nPeaks + 1] = static_cast<uint16_t>(i + 31 - __builtin_clz(mask));
-                        nPeaks += __builtin_popcount(mask);
+                        m_locations[nPeaks] = static_cast<uint16_t>(i + firstBit[mask]);
+                        m_locations[nPeaks + 1] = static_cast<uint16_t>(i + lastBit[mask]);
+                        nPeaks += popCount[mask];
                     }
                 }
             }
@@ -149,10 +152,11 @@ public:
                     __m256d nextv = _mm256_loadu_pd(dv + i + 1);
                     __m256d gtPrev = _mm256_cmp_pd(cur, prev, _CMP_GT_OQ);
                     __m256d geNext = _mm256_cmp_pd(cur, nextv, _CMP_GE_OQ);
+                    static const uint8_t firstBit[16] = {0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0};
                     int mask = _mm256_movemask_pd(_mm256_and_pd(gtPrev, geNext));
                     bool jumped = false;
                     while (mask) {
-                        int bit = __builtin_ctz(mask);
+                        int bit = firstBit[mask];
                         int cand = i + bit;
                         double x = dv[cand];
                         bool good = true;

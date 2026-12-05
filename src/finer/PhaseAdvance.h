@@ -37,6 +37,20 @@
 
 #ifdef __AVX2__
 #include <immintrin.h>
+static inline __m256d rb_fmadd_pd(__m256d a, __m256d b, __m256d c) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    return _mm256_fmadd_pd(a, b, c);
+#else
+    return _mm256_add_pd(_mm256_mul_pd(a, b), c);
+#endif
+}
+static inline __m256 rb_fmadd_ps(__m256 a, __m256 b, __m256 c) {
+#if defined(__FMA__) || defined(_MSC_VER)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
 #endif
 
 namespace RubberBand
@@ -275,7 +289,7 @@ public:
                     __m256d diff = _mm256_sub_pd(ph, expected);
                     __m256d x = _mm256_add_pd(diff, vPi);
                     __m256d k = _mm256_floor_pd(_mm256_mul_pd(x, vNegInvTwoPi));
-                    __m256d err = _mm256_add_pd(_mm256_fmadd_pd(vTwoPi, k, x), vPi);
+                    __m256d err = _mm256_add_pd(rb_fmadd_pd(vTwoPi, k, x), vPi);
                     __m256d adv = _mm256_mul_pd(vRatio, _mm256_add_pd(omega, err));
                     _mm256_storeu_pd(pUnl + i, _mm256_add_pd(_mm256_loadu_pd(pPrevOut + i), adv));
                     _mm256_storeu_pd(pPrevIn + i, ph);
@@ -299,7 +313,7 @@ public:
                     __m256 diff = _mm256_sub_ps(ph, expected);
                     __m256 x = _mm256_add_ps(diff, vPi);
                     __m256 k = _mm256_floor_ps(_mm256_mul_ps(x, vNegInvTwoPi));
-                    __m256 err = _mm256_add_ps(_mm256_fmadd_ps(vTwoPi, k, x), vPi);
+                    __m256 err = _mm256_add_ps(rb_fmadd_ps(vTwoPi, k, x), vPi);
                     __m256 adv = _mm256_mul_ps(vRatio, _mm256_add_ps(omega, err));
                     _mm256_storeu_ps(pUnl + i, _mm256_add_ps(_mm256_loadu_ps(pPrevOut + i), adv));
                     _mm256_storeu_ps(pPrevIn + i, ph);
@@ -427,7 +441,7 @@ public:
                                 __m256d vPb = _mm256_i32gather_pd(dPb, idx32, 8);
                                 __m256d vPhPeak = _mm256_i32gather_pd(dPhC, idx32, 8);
                                 __m256d vPhIn = _mm256_loadu_pd(dPhIn + i);
-                                __m256d res = _mm256_fmadd_pd(vBeta, _mm256_sub_pd(vPhIn, vPhPeak), vPb);
+                                __m256d res = rb_fmadd_pd(vBeta, _mm256_sub_pd(vPhIn, vPhPeak), vPb);
                                 _mm256_storeu_pd(dPhOut + i, res);
                             }
                         }
@@ -488,7 +502,7 @@ public:
                     __m256d a = _mm256_loadu_pd(pOut + i);
                     __m256d x = _mm256_add_pd(a, vPi);
                     __m256d k = _mm256_floor_pd(_mm256_mul_pd(x, vNegInvTwoPi));
-                    __m256d w = _mm256_add_pd(_mm256_fmadd_pd(vTwoPi, k, x), vPi);
+                    __m256d w = _mm256_add_pd(rb_fmadd_pd(vTwoPi, k, x), vPi);
                     _mm256_storeu_pd(pOut + i, w);
                     _mm256_storeu_pd(pPrev + i, w);
                 }
@@ -502,7 +516,7 @@ public:
                     __m256 a = _mm256_loadu_ps(pOut + i);
                     __m256 x = _mm256_add_ps(a, vPi);
                     __m256 k = _mm256_floor_ps(_mm256_mul_ps(x, vNegInvTwoPi));
-                    __m256 w = _mm256_add_ps(_mm256_fmadd_ps(vTwoPi, k, x), vPi);
+                    __m256 w = _mm256_add_ps(rb_fmadd_ps(vTwoPi, k, x), vPi);
                     _mm256_storeu_ps(pOut + i, w);
                     _mm256_storeu_ps(pPrev + i, w);
                 }
