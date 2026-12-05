@@ -341,7 +341,7 @@ public:
         m_sort(static_cast<size_t>(nfilters) * size, T(0)),
         m_fill(nfilters, 0),
         m_ringPos(nfilters, 0),
-        m_transRing(size == 7 ? static_cast<size_t>(nfilters) * 7 : 0, T(0)),
+        m_transRing((size == 7 || size == 9) ? static_cast<size_t>(nfilters) * size : 0, T(0)),
         m_batchFill(0),
         m_batchPos(0)
     {
@@ -409,15 +409,15 @@ public:
     }
 
     void pushAndGetAll(const T *const R__ in, T *const R__ out, int count) {
-        // Fast path for 7-tap stacks: store history in transposed [slot][filter] layout
-        // so median7All can vectorize across adjacent frequency bins with AVX2
-        if (m_size == 7 && count <= m_nfilters) {
+        // Fast path for 7-tap and 9-tap stacks: store history in transposed [slot][filter]
+        // layout so median7All/median9All can vectorize across adjacent frequency bins with AVX2
+        if ((m_size == 7 || m_size == 9) && count <= m_nfilters) {
             T *const R__ slot = m_transRing.data() + static_cast<size_t>(m_batchPos) * m_nfilters;
             for (int i = 0; i < count; ++i) {
                 slot[i] = in[i];
             }
-            m_batchPos = (m_batchPos + 1 == 7) ? 0 : m_batchPos + 1;
-            if (m_batchFill < 7) {
+            m_batchPos = (m_batchPos + 1 == m_size) ? 0 : m_batchPos + 1;
+            if (m_batchFill < m_size) {
                 ++m_batchFill;
                 for (int i = 0; i < count; ++i) {
                     push(i, in[i]);
@@ -425,7 +425,11 @@ public:
                 }
                 return;
             }
-            median7All(out, count);
+            if (m_size == 7) {
+                median7All(out, count);
+            } else {
+                median9All(out, count);
+            }
             return;
         }
         for (int i = 0; i < count; ++i) {
@@ -540,6 +544,106 @@ private:
 #endif
         for (; i < count; ++i) {
             out[i] = median7Scalar(r0[i], r1[i], r2[i], r3[i], r4[i], r5[i], r6[i]);
+        }
+    }
+
+    static inline T median9Scalar(T v0, T v1, T v2, T v3, T v4, T v5, T v6, T v7, T v8) {
+        cswap(v1, v2); cswap(v4, v5); cswap(v7, v8);
+        cswap(v0, v1); cswap(v3, v4); cswap(v6, v7);
+        cswap(v1, v2); cswap(v4, v5); cswap(v7, v8);
+        cswap(v0, v3); cswap(v3, v6);
+        cswap(v5, v8); cswap(v2, v5);
+        cswap(v1, v4); cswap(v4, v7); cswap(v1, v4);
+        cswap(v2, v4); cswap(v4, v6); cswap(v2, v4);
+        return v4;
+    }
+
+    void median9All(T *const R__ out, int count) const {
+        const T *const R__ r0 = m_transRing.data();
+        const T *const R__ r1 = r0 + m_nfilters;
+        const T *const R__ r2 = r1 + m_nfilters;
+        const T *const R__ r3 = r2 + m_nfilters;
+        const T *const R__ r4 = r3 + m_nfilters;
+        const T *const R__ r5 = r4 + m_nfilters;
+        const T *const R__ r6 = r5 + m_nfilters;
+        const T *const R__ r7 = r6 + m_nfilters;
+        const T *const R__ r8 = r7 + m_nfilters;
+        int i = 0;
+#ifdef __AVX2__
+        if (sizeof(T) == sizeof(double)) {
+            const double *d0 = reinterpret_cast<const double *>(r0);
+            const double *d1 = reinterpret_cast<const double *>(r1);
+            const double *d2 = reinterpret_cast<const double *>(r2);
+            const double *d3 = reinterpret_cast<const double *>(r3);
+            const double *d4 = reinterpret_cast<const double *>(r4);
+            const double *d5 = reinterpret_cast<const double *>(r5);
+            const double *d6 = reinterpret_cast<const double *>(r6);
+            const double *d7 = reinterpret_cast<const double *>(r7);
+            const double *d8 = reinterpret_cast<const double *>(r8);
+            double *dout = reinterpret_cast<double *>(out);
+            auto cswapPd = [](__m256d &a, __m256d &b) {
+                __m256d lo = _mm256_min_pd(a, b);
+                __m256d hi = _mm256_max_pd(a, b);
+                a = lo; b = hi;
+            };
+            for (; i + 4 <= count; i += 4) {
+                __m256d v0 = _mm256_loadu_pd(d0 + i);
+                __m256d v1 = _mm256_loadu_pd(d1 + i);
+                __m256d v2 = _mm256_loadu_pd(d2 + i);
+                __m256d v3 = _mm256_loadu_pd(d3 + i);
+                __m256d v4 = _mm256_loadu_pd(d4 + i);
+                __m256d v5 = _mm256_loadu_pd(d5 + i);
+                __m256d v6 = _mm256_loadu_pd(d6 + i);
+                __m256d v7 = _mm256_loadu_pd(d7 + i);
+                __m256d v8 = _mm256_loadu_pd(d8 + i);
+                cswapPd(v1, v2); cswapPd(v4, v5); cswapPd(v7, v8);
+                cswapPd(v0, v1); cswapPd(v3, v4); cswapPd(v6, v7);
+                cswapPd(v1, v2); cswapPd(v4, v5); cswapPd(v7, v8);
+                cswapPd(v0, v3); cswapPd(v3, v6);
+                cswapPd(v5, v8); cswapPd(v2, v5);
+                cswapPd(v1, v4); cswapPd(v4, v7); cswapPd(v1, v4);
+                cswapPd(v2, v4); cswapPd(v4, v6); cswapPd(v2, v4);
+                _mm256_storeu_pd(dout + i, v4);
+            }
+        } else if (sizeof(T) == sizeof(float)) {
+            const float *f0 = reinterpret_cast<const float *>(r0);
+            const float *f1 = reinterpret_cast<const float *>(r1);
+            const float *f2 = reinterpret_cast<const float *>(r2);
+            const float *f3 = reinterpret_cast<const float *>(r3);
+            const float *f4 = reinterpret_cast<const float *>(r4);
+            const float *f5 = reinterpret_cast<const float *>(r5);
+            const float *f6 = reinterpret_cast<const float *>(r6);
+            const float *f7 = reinterpret_cast<const float *>(r7);
+            const float *f8 = reinterpret_cast<const float *>(r8);
+            float *fout = reinterpret_cast<float *>(out);
+            auto cswapPs = [](__m256 &a, __m256 &b) {
+                __m256 lo = _mm256_min_ps(a, b);
+                __m256 hi = _mm256_max_ps(a, b);
+                a = lo; b = hi;
+            };
+            for (; i + 8 <= count; i += 8) {
+                __m256 v0 = _mm256_loadu_ps(f0 + i);
+                __m256 v1 = _mm256_loadu_ps(f1 + i);
+                __m256 v2 = _mm256_loadu_ps(f2 + i);
+                __m256 v3 = _mm256_loadu_ps(f3 + i);
+                __m256 v4 = _mm256_loadu_ps(f4 + i);
+                __m256 v5 = _mm256_loadu_ps(f5 + i);
+                __m256 v6 = _mm256_loadu_ps(f6 + i);
+                __m256 v7 = _mm256_loadu_ps(f7 + i);
+                __m256 v8 = _mm256_loadu_ps(f8 + i);
+                cswapPs(v1, v2); cswapPs(v4, v5); cswapPs(v7, v8);
+                cswapPs(v0, v1); cswapPs(v3, v4); cswapPs(v6, v7);
+                cswapPs(v1, v2); cswapPs(v4, v5); cswapPs(v7, v8);
+                cswapPs(v0, v3); cswapPs(v3, v6);
+                cswapPs(v5, v8); cswapPs(v2, v5);
+                cswapPs(v1, v4); cswapPs(v4, v7); cswapPs(v1, v4);
+                cswapPs(v2, v4); cswapPs(v4, v6); cswapPs(v2, v4);
+                _mm256_storeu_ps(fout + i, v4);
+            }
+        }
+#endif
+        for (; i < count; ++i) {
+            out[i] = median9Scalar(r0[i], r1[i], r2[i], r3[i], r4[i], r5[i], r6[i], r7[i], r8[i]);
         }
     }
 

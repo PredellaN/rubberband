@@ -118,10 +118,75 @@ public:
             if (i < n && greater(vp[i], vp[i - 1])) {
                 m_locations[nPeaks++] = static_cast<uint16_t>(i);
             }
-        } else {
-            for (int i = rangeStart; i < n; ) {
+        } else if (rangeCount >= 1) {
+            int i = rangeStart;
+            // Handle i == rangeStart separately so AVX2 loop can safely load v[i - 1]
+            {
                 T x = v[i];
-                // Quick reject using immediate neighbors before scanning +/-p window
+                bool good = true;
+                int kMax = std::min(n - 1, i + p);
+                for (int k = i + 1; k <= kMax; ++k) {
+                    if (greater(v[k], x)) {
+                        good = false;
+                        break;
+                    }
+                }
+                if (good) {
+                    m_locations[nPeaks++] = static_cast<uint16_t>(i);
+                    i += p + 1;
+                } else {
+                    ++i;
+                }
+            }
+#ifdef __AVX2__
+            if (std::is_same<GreaterThan, std::greater<T>>::value &&
+                sizeof(T) == sizeof(double)) {
+                const double *dv = reinterpret_cast<const double *>(v);
+                while (i + 4 < n) {
+                    __m256d cur = _mm256_loadu_pd(dv + i);
+                    __m256d prev = _mm256_loadu_pd(dv + i - 1);
+                    __m256d nextv = _mm256_loadu_pd(dv + i + 1);
+                    __m256d gtPrev = _mm256_cmp_pd(cur, prev, _CMP_GT_OQ);
+                    __m256d geNext = _mm256_cmp_pd(cur, nextv, _CMP_GE_OQ);
+                    int mask = _mm256_movemask_pd(_mm256_and_pd(gtPrev, geNext));
+                    bool jumped = false;
+                    while (mask) {
+                        int bit = __builtin_ctz(mask);
+                        int cand = i + bit;
+                        double x = dv[cand];
+                        bool good = true;
+                        int kMin = std::max(rangeStart, cand - p);
+                        int kMax = std::min(n - 1, cand + p);
+                        for (int k = kMin; k < cand; ++k) {
+                            if (!(x > dv[k])) {
+                                good = false;
+                                break;
+                            }
+                        }
+                        if (good) {
+                            for (int k = cand + 1; k <= kMax; ++k) {
+                                if (dv[k] > x) {
+                                    good = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (good) {
+                            m_locations[nPeaks++] = static_cast<uint16_t>(cand);
+                            i = cand + p + 1;
+                            jumped = true;
+                            break;
+                        }
+                        mask &= mask - 1;
+                    }
+                    if (!jumped) {
+                        i += 4;
+                    }
+                }
+            }
+#endif
+            while (i < n) {
+                T x = v[i];
                 if ((i > rangeStart && !greater(x, v[i - 1])) ||
                     (i + 1 < n && greater(v[i + 1], x))) {
                     ++i;

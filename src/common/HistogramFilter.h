@@ -152,8 +152,101 @@ public:
     //
     template <typename T>
     static void filter(HistogramFilter &f, T *v, int n, bool modal = false) {
+        const int flen = f.m_ringSize;
+        if (modal && f.m_histogram.size() == 3 && flen > 1 && n >= flen) {
+            int *const ring = f.m_ring.data();
+            int h[3] = { 0, 0, 0 };
+            int head = 0;
+            int count = 0;
+            int mode = f.m_mode;
+            const int half = flen / 2;
+
+            auto computeMode3 = [&h]() -> int {
+                int m = (h[1] > h[0]) ? 1 : 0;
+                int maxh = (h[1] > h[0]) ? h[1] : h[0];
+                if (h[2] > maxh) m = 2;
+                return m;
+            };
+
+            // Phase 1: fill initial half-window [0 .. half - 1]
+            for (int j = 0; j < half; ++j) {
+                int val = static_cast<int>(v[j]);
+                ring[head] = val;
+                head = (head + 1 == flen) ? 0 : head + 1;
+                ++count;
+                int height = ++h[val];
+                if (mode >= 0 && height >= h[mode]) {
+                    if (height > h[mode] || val < mode) {
+                        mode = val;
+                    }
+                }
+            }
+
+            // Phase 2: ramp up [half .. flen - 1]
+            for (int j = half; j < flen; ++j) {
+                int val = static_cast<int>(v[j]);
+                ring[head] = val;
+                head = (head + 1 == flen) ? 0 : head + 1;
+                ++count;
+                int height = ++h[val];
+                if (mode >= 0 && height >= h[mode]) {
+                    if (height > h[mode] || val < mode) {
+                        mode = val;
+                    }
+                }
+                if (mode < 0) {
+                    mode = computeMode3();
+                }
+                v[j - half] = static_cast<T>(mode);
+            }
+
+            // Phase 3: steady state [flen .. n - 1]
+            for (int j = flen; j < n; ++j) {
+                int toDrop = ring[head];
+                --h[toDrop];
+                int val = static_cast<int>(v[j]);
+                ring[head] = val;
+                head = (head + 1 == flen) ? 0 : head + 1;
+                int height = ++h[val];
+                if (mode >= 0 && height >= h[mode]) {
+                    if (height > h[mode] || val < mode) {
+                        mode = val;
+                    }
+                }
+                if (mode < 0) {
+                    mode = computeMode3();
+                }
+                v[j - half] = static_cast<T>(mode);
+            }
+
+            // Phase 4: drain tail [n - half .. n - 1]
+            for (int i = n - half; i < n; ++i) {
+                if (count > 0) {
+                    int tail = head - count;
+                    if (tail < 0) tail += flen;
+                    int toDrop = ring[tail];
+                    --count;
+                    --h[toDrop];
+                    if (toDrop == mode) {
+                        mode = -1;
+                    }
+                }
+                if (mode < 0) {
+                    mode = computeMode3();
+                }
+                v[i] = static_cast<T>(mode);
+            }
+
+            f.m_ringHead = head;
+            f.m_ringCount = count;
+            f.m_histogram[0] = h[0];
+            f.m_histogram[1] = h[1];
+            f.m_histogram[2] = h[2];
+            f.m_mode = mode;
+            return;
+        }
+
         f.reset();
-        int flen = f.getFilterLength();
         int i = -(flen / 2);
         int j = 0;
         while (i != n) {
