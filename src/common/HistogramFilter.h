@@ -43,13 +43,16 @@ class HistogramFilter
 {
 public:
     HistogramFilter(int nValues, int filterLength) :
-        m_buffer(filterLength),
+        m_ring(filterLength, 0),
+        m_ringSize(filterLength),
+        m_ringHead(0),
+        m_ringCount(0),
         m_histogram(nValues, 0),
         m_mode(-1) { }
     ~HistogramFilter() { }
 
     int getFilterLength() const {
-        return m_buffer.getSize();
+        return m_ringSize;
     }
 
     int getNValues() const {
@@ -57,18 +60,22 @@ public:
     }
     
     void reset() {
-        m_buffer.reset();
+        m_ringHead = 0;
+        m_ringCount = 0;
         for (int i = 0; i < getNValues(); ++i) {
             m_histogram[i] = 0;
         }
     }
     
     void push(int value) {
-        if (m_buffer.getWriteSpace() == 0) {
-            int toDrop = m_buffer.readOne();
+        if (m_ringCount == m_ringSize) {
+            int toDrop = m_ring[m_ringHead];
             --m_histogram[toDrop];
+        } else {
+            ++m_ringCount;
         }
-        m_buffer.writeOne(value);
+        m_ring[m_ringHead] = value;
+        m_ringHead = (m_ringHead + 1 == m_ringSize) ? 0 : m_ringHead + 1;
         int height = ++m_histogram[value];
         if (m_mode >= 0 && height >= m_histogram[m_mode]) {
             if (height > m_histogram[m_mode] || value < m_mode) {
@@ -78,8 +85,11 @@ public:
     }
 
     void drop() {
-        if (m_buffer.getReadSpace() > 0) {
-            int toDrop = m_buffer.readOne();
+        if (m_ringCount > 0) {
+            int tail = m_ringHead - m_ringCount;
+            if (tail < 0) tail += m_ringSize;
+            int toDrop = m_ring[tail];
+            --m_ringCount;
             --m_histogram[toDrop];
             if (toDrop == m_mode) {
                 m_mode = -1;
@@ -91,7 +101,7 @@ public:
      *  the median lies between two values, return the first of them.
      */
     int getMedian() const {
-        int half = (m_buffer.getReadSpace() + 1) / 2;
+        int half = (m_ringCount + 1) / 2;
         int acc = 0;
         int nvalues = getNValues();
         for (int i = 0; i < nvalues; ++i) {
@@ -201,7 +211,10 @@ public:
     }
     
 private:
-    SingleThreadRingBuffer<int> m_buffer;
+    std::vector<int> m_ring;
+    int m_ringSize;
+    int m_ringHead;
+    int m_ringCount;
     std::vector<int> m_histogram;
     mutable int m_mode;
 };

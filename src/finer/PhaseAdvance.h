@@ -68,6 +68,7 @@ public:
         m_prevInPhase = allocate_and_zero_channels<process_t>(ch, m_binCount);
         m_prevOutPhase = allocate_and_zero_channels<process_t>(ch, m_binCount);
         m_unlocked = allocate_and_zero_channels<process_t>(ch, m_binCount);
+        m_peakBase = allocate_and_zero_channels<process_t>(ch, m_binCount);
 
         for (int c = 0; c < ch; ++c) {
             for (int i = 0; i < m_binCount; ++i) {
@@ -84,6 +85,7 @@ public:
         deallocate_channels(m_prevInPhase, ch);
         deallocate_channels(m_prevOutPhase, ch);
         deallocate_channels(m_unlocked, ch);
+        deallocate_channels(m_peakBase, ch);
     }
 
     void reset() {
@@ -91,6 +93,7 @@ public:
         v_zero_channels(m_prevPeaks, ch, m_binCount);
         v_zero_channels(m_prevInPhase, ch, m_binCount);
         v_zero_channels(m_prevOutPhase, ch, m_binCount);
+        v_zero_channels(m_peakBase, ch, m_binCount);
     }
     
     void advance(process_t *const *outPhase,
@@ -271,100 +274,100 @@ public:
             b1 = std::min(hi, highest);
         };
 
-        for (int c = 0; c < channels; ++c) {
-            const Guide::Guidance *g = guidance[c];
-            const process_t *const phIn = phase[c];
-            const process_t *const unl = m_unlocked[c];
-            process_t *const phOut = outPhase[c];
-
-            int pr0, pr1, k0, k1, prOther0 = 1, prOther1 = 0;
-            int hu0, hu1, cl0, cl1;
-            rangeToBins(g->phaseReset, pr0, pr1);
-            rangeToBins(g->kick, k0, k1);
-            if (usingMidSide && channels == 2 && c == 0) {
-                rangeToBins(guidance[1]->phaseReset, prOther0, prOther1);
+        if (inhop == outhop) {
+            const int copyCount = highest - lowest + 1;
+            for (int c = 0; c < channels; ++c) {
+                v_copy(outPhase[c] + lowest, m_unlocked[c] + lowest, copyCount);
             }
-            rangeToBins(g->highUnlocked, hu0, hu1);
-            rangeToBins(g->channelLock, cl0, cl1);
-
-            int clOther0 = 1, clOther1 = 0;
-            if (channels == 2 && cl0 <= cl1) {
-                rangeToBins(guidance[1 - c]->channelLock, clOther0, clOther1);
-            }
-
-            int phaseLockBand = 0;
-            int nextBandBin = highest + 1;
-            auto updateBandBin = [&]() {
-                if (phaseLockBand + 1 < g->phaseLockBandCount) {
-                    process_t f1 = g->phaseLockBands[phaseLockBand].f1;
-                    int b = static_cast<int>(std::floor(f1 * freqToBin)) + 1;
-                    while (b > lowest && process_t(b - 1) * binToFreq > f1) --b;
-                    while (b <= highest && process_t(b) * binToFreq <= f1) ++b;
-                    nextBandBin = b;
-                } else {
-                    nextBandBin = highest + 1;
+        } else {
+            for (int c = 0; c < channels; ++c) {
+                const process_t *const unl = m_unlocked[c];
+                const process_t *const prevOut = m_prevOutPhase[c];
+                const uint16_t *const prevPeaks = m_prevPeaks[c];
+                process_t *const pb = m_peakBase[c];
+                for (int i = lowest; i <= highest; ++i) {
+                    pb[i] = (unl[i] - prevOut[i]) + prevOut[prevPeaks[i]];
                 }
-            };
-            updateBandBin();
-
-            if (inhop == outhop) {
-                v_copy(phOut + lowest, unl + lowest, highest - lowest + 1);
-                continue;
             }
 
-            // Iterate per phase-lock band so beta is constant across each inner loop
-            int bandStart = lowest;
-            for (int band = 0; band < g->phaseLockBandCount && bandStart <= highest; ++band) {
-                int bandEnd = highest;
-                if (band + 1 < g->phaseLockBandCount) {
-                    process_t f1 = g->phaseLockBands[band].f1;
-                    int b = static_cast<int>(std::floor(f1 * freqToBin)) + 1;
-                    while (b > lowest && process_t(b - 1) * binToFreq > f1) --b;
-                    while (b <= highest && process_t(b) * binToFreq <= f1) ++b;
-                    bandEnd = std::min(highest, b - 1);
+            for (int c = 0; c < channels; ++c) {
+                const Guide::Guidance *g = guidance[c];
+                const process_t *const phIn = phase[c];
+                const process_t *const unl = m_unlocked[c];
+                process_t *const phOut = outPhase[c];
+
+                int pr0, pr1, k0, k1, prOther0 = 1, prOther1 = 0;
+                int hu0, hu1, cl0, cl1;
+                rangeToBins(g->phaseReset, pr0, pr1);
+                rangeToBins(g->kick, k0, k1);
+                if (usingMidSide && channels == 2 && c == 0) {
+                    rangeToBins(guidance[1]->phaseReset, prOther0, prOther1);
                 }
-                if (bandEnd < bandStart) continue;
+                rangeToBins(g->highUnlocked, hu0, hu1);
+                rangeToBins(g->channelLock, cl0, cl1);
 
-                const process_t beta = process_t(g->phaseLockBands[band].beta);
-                const uint16_t *const curPeaksC = m_currentPeaks[c];
-                const uint16_t *const prevPeaksC = m_prevPeaks[c];
+                int clOther0 = 1, clOther1 = 0;
+                if (channels == 2 && cl0 <= cl1) {
+                    rangeToBins(guidance[1 - c]->channelLock, clOther0, clOther1);
+                }
 
-                for (int i = bandStart; i <= bandEnd; ++i) {
-                    process_t ph;
-                    if ((i >= pr0 && i <= pr1) || (i >= k0 && i <= k1) ||
-                        (i >= prOther0 && i <= prOther1)) {
-                        ph = phIn[i];
-                    } else if (i >= hu0 && i <= hu1) {
-                        ph = unl[i];
-                    } else {
-                        int peak = curPeaksC[i];
-                        int prevPeak = prevPeaksC[peak];
-                        int peakCh = c;
-                        if (i >= cl0 && i <= cl1) {
-                            int other = m_greatestChannel[i];
-                            bool otherLocked = (other != c) &&
-                                ((channels == 2) ? (i >= clOther0 && i <= clOther1)
-                                                 : inRange(process_t(i) * binToFreq,
-                                                           guidance[other]->channelLock));
+                // Iterate per phase-lock band so beta is constant across each inner loop
+                int bandStart = lowest;
+                for (int band = 0; band < g->phaseLockBandCount && bandStart <= highest; ++band) {
+                    int bandEnd = highest;
+                    if (band + 1 < g->phaseLockBandCount) {
+                        process_t f1 = g->phaseLockBands[band].f1;
+                        int b = static_cast<int>(std::floor(f1 * freqToBin)) + 1;
+                        while (b > lowest && process_t(b - 1) * binToFreq > f1) --b;
+                        while (b <= highest && process_t(b) * binToFreq <= f1) ++b;
+                        bandEnd = std::min(highest, b - 1);
+                    }
+                    if (bandEnd < bandStart) continue;
+
+                    const process_t beta = process_t(g->phaseLockBands[band].beta);
+                    const uint16_t *const curPeaksC = m_currentPeaks[c];
+                    const uint16_t *const prevPeaksC = m_prevPeaks[c];
+                    const process_t *const pbC = m_peakBase[c];
+                    const process_t *const phC = phase[c];
+                    const int bCl0 = std::max(bandStart, cl0);
+                    const int bCl1 = std::min(bandEnd, cl1);
+
+                    for (int i = bandStart; i < bCl0; ++i) {
+                        const int peak = curPeaksC[i];
+                        phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
+                    }
+                    for (int i = bCl0; i <= bCl1; ++i) {
+                        const int peak = curPeaksC[i];
+                        const int other = m_greatestChannel[i];
+                        if (other != c) {
+                            const bool otherLocked = (channels == 2)
+                                ? (i >= clOther0 && i <= clOther1)
+                                : inRange(process_t(i) * binToFreq,
+                                          guidance[other]->channelLock);
                             if (otherLocked) {
-                                int otherPeak = m_currentPeaks[other][i];
-                                int otherPrevPeak = m_prevPeaks[other][otherPeak];
-                                if (otherPrevPeak == prevPeak) {
-                                    peakCh = other;
+                                const int prevPeak = prevPeaksC[peak];
+                                const int otherPeak = m_currentPeaks[other][i];
+                                if (m_prevPeaks[other][otherPeak] == prevPeak) {
+                                    const process_t peakNew = m_prevOutPhase[other][prevPeak] +
+                                        (m_unlocked[other][peak] - m_prevOutPhase[other][peak]);
+                                    phOut[i] = peakNew + beta * (phIn[i] - phase[other][peak]);
+                                    continue;
                                 }
                             }
                         }
-                        process_t peakAdvance =
-                            m_unlocked[peakCh][peak] - m_prevOutPhase[peakCh][peak];
-                        process_t peakNew =
-                            m_prevOutPhase[peakCh][prevPeak] + peakAdvance;
-                        process_t diff =
-                            process_t(phIn[i]) - process_t(phase[peakCh][peak]);
-                        ph = peakNew + beta * diff;
+                        phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
                     }
-                    phOut[i] = ph;
+                    for (int i = std::max(bandStart, bCl1 + 1); i <= bandEnd; ++i) {
+                        const int peak = curPeaksC[i];
+                        phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
+                    }
+                    bandStart = bandEnd + 1;
                 }
-                bandStart = bandEnd + 1;
+
+                if (hu0 <= hu1) v_copy(phOut + hu0, unl + hu0, hu1 - hu0 + 1);
+                if (pr0 <= pr1) v_copy(phOut + pr0, phIn + pr0, pr1 - pr0 + 1);
+                if (k0 <= k1)   v_copy(phOut + k0,  phIn + k0,  k1 - k0 + 1);
+                if (prOther0 <= prOther1) v_copy(phOut + prOther0, phIn + prOther0, prOther1 - prOther0 + 1);
             }
         }
 
@@ -429,6 +432,7 @@ protected:
     process_t **m_prevInPhase;
     process_t **m_prevOutPhase;
     process_t **m_unlocked;
+    process_t **m_peakBase;
     bool m_reported;
 
     bool inRange(process_t f, const Guide::Range &r) {
