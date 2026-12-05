@@ -60,7 +60,8 @@ public:
         m_log(log),
         m_binCount(parameters.fftSize / 2 + 1),
         m_peakPicker(m_binCount),
-        m_reported(false) {
+        m_reported(false),
+        m_havePrevPeaks(false) {
         int ch = m_parameters.channels;
         m_currentPeaks = allocate_and_zero_channels<uint16_t>(ch, m_binCount);
         m_prevPeaks = allocate_and_zero_channels<uint16_t>(ch, m_binCount);
@@ -94,6 +95,7 @@ public:
         v_zero_channels(m_prevInPhase, ch, m_binCount);
         v_zero_channels(m_prevOutPhase, ch, m_binCount);
         v_zero_channels(m_peakBase, ch, m_binCount);
+        m_havePrevPeaks = false;
     }
     
     void advance(process_t *const *outPhase,
@@ -140,10 +142,35 @@ public:
             m_reported = true;
         }
         
+        bool canReusePrevPeaks = m_havePrevPeaks;
+        for (int c = 0; c < channels; ++c) {
+            if (!canReusePrevPeaks) {
+                m_peakPicker.findNearestAndNextPeaks(prevMag[c],
+                                                     lowest, highest - lowest + 1,
+                                                     1, m_prevPeaks[c],
+                                                     nullptr);
+            }
+        }
+
+        bool allP1Full = true;
         for (int c = 0; c < channels; ++c) {
             uint16_t *const curPeaks = m_currentPeaks[c];
-            for (int i = lowest; i <= highest; ++i) {
-                curPeaks[i] = static_cast<uint16_t>(i);
+            bool coveredFull = false;
+            if (guidance[c]->phaseLockBandCount == 1 && guidance[c]->phaseLockBands[0].p == 1) {
+                const auto &band = guidance[c]->phaseLockBands[0];
+                int startBin = binForFrequency
+                    (band.f0, m_parameters.fftSize, m_parameters.sampleRate);
+                int endBin = binForFrequency
+                    (band.f1, m_parameters.fftSize, m_parameters.sampleRate);
+                if (startBin <= lowest && endBin >= highest) {
+                    coveredFull = true;
+                }
+            }
+            if (!coveredFull) {
+                allP1Full = false;
+                for (int i = lowest; i <= highest; ++i) {
+                    curPeaks[i] = static_cast<uint16_t>(i);
+                }
             }
             for (int i = 0; i < guidance[c]->phaseLockBandCount; ++i) {
                 const auto &band = guidance[c]->phaseLockBands[i];
@@ -152,6 +179,7 @@ public:
                 int endBin = binForFrequency
                     (band.f1, m_parameters.fftSize, m_parameters.sampleRate);
                 if (startBin > highest || endBin < lowest) continue;
+                if (startBin < lowest) startBin = lowest;
                 if (endBin > highest) endBin = highest;
                 int count = endBin - startBin + 1;
                 if (count < 1) continue;
@@ -160,13 +188,19 @@ public:
                                                      band.p, m_currentPeaks[c],
                                                      nullptr);
             }
-            m_peakPicker.findNearestAndNextPeaks(prevMag[c],
-                                                 lowest, highest - lowest + 1,
-                                                 1, m_prevPeaks[c],
-                                                 nullptr);
         }
 
-        if (channels > 1) {
+        if (channels == 2) {
+            const process_t *const m0 = mag[0];
+            const process_t *const m1 = mag[1];
+            uint8_t *const gc = m_greatestChannel;
+#ifdef __GNUC__
+            #pragma GCC ivdep
+#endif
+            for (int i = lowest; i <= highest; ++i) {
+                gc[i] = (m1[i] > m0[i]) ? 1 : 0;
+            }
+        } else if (channels > 2) {
             for (int i = lowest; i <= highest; ++i) {
                 int gc = 0;
                 float gmag = mag[0][i];
@@ -414,6 +448,16 @@ public:
                 prevOut[i] = w;
             }
         }
+
+        if (allP1Full) {
+            const int peakCopyCount = highest - lowest + 1;
+            for (int c = 0; c < channels; ++c) {
+                v_copy(m_prevPeaks[c] + lowest, m_currentPeaks[c] + lowest, peakCopyCount);
+            }
+            m_havePrevPeaks = true;
+        } else {
+            m_havePrevPeaks = false;
+        }
     }
 
     void setDebugLevel(int debugLevel) {
@@ -434,6 +478,7 @@ protected:
     process_t **m_unlocked;
     process_t **m_peakBase;
     bool m_reported;
+    bool m_havePrevPeaks;
 
     bool inRange(process_t f, const Guide::Range &r) {
         return r.present && f >= r.f0 && f < r.f1;

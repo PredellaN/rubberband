@@ -25,7 +25,12 @@
 #define RUBBERBAND_PEAK_H
 
 #include <cstdint>
+#include <type_traits>
 #include <vector>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 namespace RubberBand
 {
@@ -75,7 +80,6 @@ public:
         GreaterThan greater;
 
         if (p == 1 && rangeCount >= 2) {
-            // Specialized p==1 fast path: checks immediate neighbors and skips i+1 after a peak
             const T *const R__ vp = v;
             int i = rangeStart;
             if (!greater(vp[i + 1], vp[i])) {
@@ -84,6 +88,25 @@ public:
             } else {
                 ++i;
             }
+#ifdef __AVX2__
+            if (std::is_same<GreaterThan, std::greater<T>>::value &&
+                sizeof(T) == sizeof(double)) {
+                const double *dv = reinterpret_cast<const double *>(vp);
+                for (; i + 4 < n; i += 4) {
+                    __m256d cur  = _mm256_loadu_pd(dv + i);
+                    __m256d prev = _mm256_loadu_pd(dv + i - 1);
+                    __m256d nextv = _mm256_loadu_pd(dv + i + 1);
+                    __m256d gtPrev = _mm256_cmp_pd(cur, prev, _CMP_GT_OQ);
+                    __m256d geNext = _mm256_cmp_pd(cur, nextv, _CMP_GE_OQ);
+                    int mask = _mm256_movemask_pd(_mm256_and_pd(gtPrev, geNext));
+                    while (mask) {
+                        int bit = __builtin_ctz(mask);
+                        m_locations[nPeaks++] = static_cast<uint16_t>(i + bit);
+                        mask &= mask - 1;
+                    }
+                }
+            }
+#endif
             while (i + 1 < n) {
                 if (greater(vp[i], vp[i - 1]) && !greater(vp[i + 1], vp[i])) {
                     m_locations[nPeaks++] = static_cast<uint16_t>(i);

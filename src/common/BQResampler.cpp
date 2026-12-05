@@ -28,6 +28,10 @@
 #include <iostream>
 #include <algorithm>
 
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
 #include "Allocators.h"
 #include "VectorOps.h"
 
@@ -649,13 +653,28 @@ BQResampler::reconstruct_stereo(state *s, float &outL, float &outR) const
     const float *const BQ_R__ flt = s->phase_sorted_filter.data() + pr.start_index;
     const float *const BQ_R__ buf = s->buffer.data() + s->read_pos + s->left;
 
-    // Accumulate L and R in one pass over the filter coefficients (interleaved stride 2)
     float sumL = 0.0f;
     float sumR = 0.0f;
-#ifdef __GNUC__
-    #pragma GCC ivdep
+    int i = 0;
+#ifdef __AVX2__
+    __m256 acc = _mm256_setzero_ps();
+    const __m256i shuf = _mm256_set_epi32(3, 3, 2, 2, 1, 1, 0, 0);
+    for (; i + 4 <= dot_length; i += 4) {
+        __m128 f4 = _mm_loadu_ps(flt + i);
+        __m256 f8 = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(f4), shuf);
+        __m256 b8 = _mm256_loadu_ps(buf + i * 2);
+        acc = _mm256_fmadd_ps(f8, b8, acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s4 = _mm_add_ps(lo, hi); // [L0+L2, R0+R2, L1+L3, R1+R3]
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    alignas(16) float tmp[4];
+    _mm_store_ps(tmp, s2);
+    sumL = tmp[0];
+    sumR = tmp[1];
 #endif
-    for (int i = 0; i < dot_length; ++i) {
+    for (; i < dot_length; ++i) {
         const float f = flt[i];
         sumL += f * buf[i * 2];
         sumR += f * buf[i * 2 + 1];
