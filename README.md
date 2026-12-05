@@ -26,6 +26,8 @@ Measured with `./test_mixxx_sim_all.sh` simulating a real-time Mixxx deck (+8% t
 - **`r3`**: **132.42 dB SNR** | RMS Diff: `-150.87 dBFS` | Max Abs Diff: `-111.63 dBFS`
 - **`r3-short`**: **140.74 dB SNR** | RMS Diff: `-159.30 dBFS` | Max Abs Diff: `-134.95 dBFS`
 
+Effective real-life gains in Mixxx are closer to **2x**. Please provide feedback on your experience if you decide to test this!
+
 ---
 
 ## Key Optimizations in `default`
