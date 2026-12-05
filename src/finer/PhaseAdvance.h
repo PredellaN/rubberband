@@ -31,6 +31,7 @@
 #include "../common/Profiler.h"
 
 #include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <functional>
 
@@ -156,14 +157,23 @@ public:
         for (int c = 0; c < channels; ++c) {
             uint16_t *const curPeaks = m_currentPeaks[c];
             bool coveredFull = false;
-            if (guidance[c]->phaseLockBandCount == 1 && guidance[c]->phaseLockBands[0].p == 1) {
-                const auto &band = guidance[c]->phaseLockBands[0];
-                int startBin = binForFrequency
-                    (band.f0, m_parameters.fftSize, m_parameters.sampleRate);
-                int endBin = binForFrequency
-                    (band.f1, m_parameters.fftSize, m_parameters.sampleRate);
-                if (startBin <= lowest && endBin >= highest) {
+            if (guidance[c]->phaseLockBandCount >= 1 && guidance[c]->phaseLockBands[0].p == 1) {
+                const auto &band0 = guidance[c]->phaseLockBands[0];
+                int startBin0 = binForFrequency
+                    (band0.f0, m_parameters.fftSize, m_parameters.sampleRate);
+                int endBin0 = binForFrequency
+                    (band0.f1, m_parameters.fftSize, m_parameters.sampleRate);
+                if (startBin0 <= lowest && endBin0 >= highest) {
                     coveredFull = true;
+                    for (int i = 1; i < guidance[c]->phaseLockBandCount; ++i) {
+                        const auto &b = guidance[c]->phaseLockBands[i];
+                        int sb = binForFrequency(b.f0, m_parameters.fftSize, m_parameters.sampleRate);
+                        int eb = binForFrequency(b.f1, m_parameters.fftSize, m_parameters.sampleRate);
+                        if (sb <= highest && eb >= lowest) {
+                            coveredFull = false;
+                            break;
+                        }
+                    }
                 }
             }
             if (!coveredFull) {
@@ -194,10 +204,26 @@ public:
             const process_t *const m0 = mag[0];
             const process_t *const m1 = mag[1];
             uint8_t *const gc = m_greatestChannel;
-#ifdef __GNUC__
-            #pragma GCC ivdep
+            int i = lowest;
+#ifdef __AVX2__
+            if (sizeof(process_t) == sizeof(double)) {
+                static const uint32_t maskToBytes[16] = {
+                    0x00000000u, 0x00000001u, 0x00000100u, 0x00000101u,
+                    0x00010000u, 0x00010001u, 0x00010100u, 0x00010101u,
+                    0x01000000u, 0x01000001u, 0x01000100u, 0x01000101u,
+                    0x01010000u, 0x01010001u, 0x01010100u, 0x01010101u
+                };
+                const double *dm0 = reinterpret_cast<const double *>(m0);
+                const double *dm1 = reinterpret_cast<const double *>(m1);
+                for (; i + 4 <= highest + 1; i += 4) {
+                    __m256d v0 = _mm256_loadu_pd(dm0 + i);
+                    __m256d v1 = _mm256_loadu_pd(dm1 + i);
+                    int mask = _mm256_movemask_pd(_mm256_cmp_pd(v1, v0, _CMP_GT_OQ));
+                    std::memcpy(gc + i, &maskToBytes[mask], 4);
+                }
+            }
 #endif
-            for (int i = lowest; i <= highest; ++i) {
+            for (; i <= highest; ++i) {
                 gc[i] = (m1[i] > m0[i]) ? 1 : 0;
             }
         } else if (channels > 2) {

@@ -155,16 +155,17 @@ public:
                         int cand = i + bit;
                         double x = dv[cand];
                         bool good = true;
+                        // Immediate neighbors (cand - 1, cand + 1) were already verified by the AVX2 mask
                         int kMin = std::max(rangeStart, cand - p);
                         int kMax = std::min(n - 1, cand + p);
-                        for (int k = kMin; k < cand; ++k) {
+                        for (int k = kMin; k < cand - 1; ++k) {
                             if (!(x > dv[k])) {
                                 good = false;
                                 break;
                             }
                         }
                         if (good) {
-                            for (int k = cand + 1; k <= kMax; ++k) {
+                            for (int k = cand + 2; k <= kMax; ++k) {
                                 if (dv[k] > x) {
                                     good = false;
                                     break;
@@ -227,12 +228,27 @@ public:
                 for (int k = 1; k < nPeaks; ++k) {
                     const uint16_t left = m_locations[k - 1];
                     const uint16_t right = m_locations[k];
-                    const int leftEnd = (int(left) + int(right) - 1) >> 1;
-                    for (int i = left + 1; i <= leftEnd; ++i) {
-                        nearest[i] = static_cast<IdxT>(left);
-                    }
-                    for (int i = leftEnd + 1; i <= right; ++i) {
-                        nearest[i] = static_cast<IdxT>(right);
+                    const int d = int(right) - int(left);
+                    if (d == 2) {
+                        nearest[left + 1] = static_cast<IdxT>(right);
+                        nearest[left + 2] = static_cast<IdxT>(right);
+                    } else if (d == 3) {
+                        nearest[left + 1] = static_cast<IdxT>(left);
+                        nearest[left + 2] = static_cast<IdxT>(right);
+                        nearest[left + 3] = static_cast<IdxT>(right);
+                    } else if (d == 4) {
+                        nearest[left + 1] = static_cast<IdxT>(left);
+                        nearest[left + 2] = static_cast<IdxT>(right);
+                        nearest[left + 3] = static_cast<IdxT>(right);
+                        nearest[left + 4] = static_cast<IdxT>(right);
+                    } else {
+                        const int leftEnd = (int(left) + int(right) - 1) >> 1;
+                        for (int i = left + 1; i <= leftEnd; ++i) {
+                            nearest[i] = static_cast<IdxT>(left);
+                        }
+                        for (int i = leftEnd + 1; i <= right; ++i) {
+                            nearest[i] = static_cast<IdxT>(right);
+                        }
                     }
                 }
                 const uint16_t pLast = m_locations[nPeaks - 1];
