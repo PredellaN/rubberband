@@ -180,20 +180,35 @@ BQResampler::resampleInterleaved(float *const out,
     }
 
     int i = 0, o = 0;
-    int bufsize = m_s->buffer.size();
+    auto compactIfNeeded = [](state *s) {
+        if (s->read_pos + s->win_size > int(s->buffer.size())) {
+            int rem = s->fill - s->read_pos;
+            if (rem > 0) {
+                v_move(s->buffer.data(), s->buffer.data() + s->read_pos, rem);
+            } else {
+                rem = 0;
+            }
+            v_zero(s->buffer.data() + rem, int(s->buffer.size()) - rem);
+            s->fill = rem;
+            s->read_pos = 0;
+        }
+    };
 
     int incount_samples = incount * m_channels;
     int outspace_samples = outspace * m_channels;
     
     while (o < outspace_samples) {
-        while (i < incount_samples && m_s->fill < bufsize) {
+        compactIfNeeded(m_s);
+        int bufend = m_s->read_pos + m_s->win_size;
+        while (i < incount_samples && m_s->fill < bufend) {
             m_s->buffer[m_s->fill++] = in[i++];
         }
         // Stereo fast path: reconstruct L and R together from the same filter phase
         if (m_channels == 2 && m_s->current_channel == 0 && o + 1 < outspace_samples) {
-            if (m_s->fill == bufsize ||
-                (final && m_s->fill > m_s->centre) ||
-                (final && m_s->fill == m_s->centre &&
+            int relFill = m_s->fill - m_s->read_pos;
+            if (relFill >= m_s->win_size ||
+                (final && relFill > m_s->centre) ||
+                (final && relFill == m_s->centre &&
                  m_s->current_phase != m_s->initial_phase)) {
                 reconstruct_stereo(m_s, out[o], out[o + 1]);
                 o += 2;
@@ -202,11 +217,12 @@ BQResampler::resampleInterleaved(float *const out,
                 break;
             }
         }
-        if (m_s->fill == bufsize) {
+        int relFill = m_s->fill - m_s->read_pos;
+        if (relFill >= m_s->win_size) {
             out[o++] = reconstruct_one(m_s);
-        } else if (final && m_s->fill > m_s->centre) {
+        } else if (final && relFill > m_s->centre) {
             out[o++] = reconstruct_one(m_s);
-        } else if (final && m_s->fill == m_s->centre &&
+        } else if (final && relFill == m_s->centre &&
                    m_s->current_phase != m_s->initial_phase) {
             out[o++] = reconstruct_one(m_s);
         } else {
@@ -214,13 +230,14 @@ BQResampler::resampleInterleaved(float *const out,
         }
     }
 
-    int fbufsize = m_fade->buffer.size();
     int fi = 0, fo = 0;
     while (fo < o && m_fade_count > 0) {
-        while (fi < incount_samples && m_fade->fill < fbufsize) {
+        compactIfNeeded(m_fade);
+        int fbufend = m_fade->read_pos + m_fade->win_size;
+        while (fi < incount_samples && m_fade->fill < fbufend) {
             m_fade->buffer[m_fade->fill++] = in[fi++];
         }
-        if (m_fade->fill == fbufsize) {
+        if (m_fade->fill - m_fade->read_pos >= m_fade->win_size) {
             double r = reconstruct_one(m_fade);
             double fadeWith = out[fo];
             double extent = double(m_fade_count - 1) / double(fade_length);
@@ -556,7 +573,7 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
 
     int buffer_length = buffer_left + buffer_right;
     buffer_length = max(buffer_length,
-                        int(prev_state.buffer.size() / m_channels));
+                        int(prev_state.win_size / m_channels));
 
     target_state.centre = buffer_length / 2;
     target_state.left = target_state.centre - buffer_left;
@@ -566,6 +583,9 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
     target_state.centre *= m_channels;
     target_state.left *= m_channels;
     target_state.fill *= m_channels;
+    target_state.win_size = buffer_length;
+    target_state.read_pos = 0;
+    const int alloc_length = buffer_length + 4096 * m_channels;
     
     int n_phases = int(target_state.phase_info.size());
 
@@ -581,17 +601,25 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
              << " of " << n_phases << endl;
     }
 
-    if (prev_state.buffer.size() > 0) {
-        if (int(prev_state.buffer.size()) == buffer_length) {
-            target_state.buffer = prev_state.buffer;
-            target_state.fill = prev_state.fill;
+    if (prev_state.win_size > 0) {
+        int prev_rel_fill = prev_state.fill - prev_state.read_pos;
+        if (prev_rel_fill < 0) prev_rel_fill = 0;
+        if (prev_rel_fill > alloc_length) prev_rel_fill = alloc_length;
+        if (prev_state.win_size == buffer_length) {
+            target_state.buffer = floatbuf(alloc_length, 0.0);
+            if (prev_rel_fill > 0) {
+                v_copy(target_state.buffer.data(),
+                       prev_state.buffer.data() + prev_state.read_pos,
+                       prev_rel_fill);
+            }
+            target_state.fill = prev_rel_fill;
         } else {
-            target_state.buffer = floatbuf(buffer_length, 0.0);
-            for (int i = 0; i < prev_state.fill; ++i) {
+            target_state.buffer = floatbuf(alloc_length, 0.0);
+            for (int i = 0; i < prev_rel_fill; ++i) {
                 int offset = i - prev_state.centre;
                 int new_ix = offset + target_state.centre;
                 if (new_ix >= 0 && new_ix < buffer_length) {
-                    target_state.buffer[new_ix] = prev_state.buffer[i];
+                    target_state.buffer[new_ix] = prev_state.buffer[prev_state.read_pos + i];
                     target_state.fill = new_ix + 1;
                 }
             }
@@ -605,7 +633,7 @@ BQResampler::state_for_ratio(BQResampler::state &target_state,
             target_state.current_phase = n_phases - 1;
         }
     } else {
-        target_state.buffer = floatbuf(buffer_length, 0.0);
+        target_state.buffer = floatbuf(alloc_length, 0.0);
     }
 }
 
@@ -616,10 +644,10 @@ BQResampler::reconstruct_stereo(state *s, float &outL, float &outR) const
     const int phase_length = pr.length;
     const int dot_length =
         min(phase_length,
-            (int(s->buffer.size()) - s->left) / 2);
+            (s->win_size - s->left) / 2);
 
     const float *const BQ_R__ flt = s->phase_sorted_filter.data() + pr.start_index;
-    const float *const BQ_R__ buf = s->buffer.data() + s->left;
+    const float *const BQ_R__ buf = s->buffer.data() + s->read_pos + s->left;
 
     // Accumulate L and R in one pass over the filter coefficients (interleaved stride 2)
     float sumL = 0.0f;
@@ -633,14 +661,7 @@ BQResampler::reconstruct_stereo(state *s, float &outL, float &outR) const
         sumR += f * buf[i * 2 + 1];
     }
 
-    if (pr.drop > 0) {
-        const int drop = pr.drop * 2;
-        const int rem = int(s->buffer.size()) - drop;
-        v_move(s->buffer.data(), s->buffer.data() + drop, rem);
-        v_zero(s->buffer.data() + rem, drop);
-        s->fill -= drop;
-    }
-
+    s->read_pos += pr.drop * 2;
     s->current_phase = pr.next_phase;
 
     const float scale = float(s->parameters.scale);
@@ -657,17 +678,17 @@ BQResampler::reconstruct_one(state *s) const
 
     int dot_length =
         min(phase_length,
-            (int(s->buffer.size()) - s->left) / m_channels);
+            (s->win_size - s->left) / m_channels);
 
     int phase_start = pr.start_index;
     if (m_channels == 1) {
         result = v_multiply_and_sum
             (s->phase_sorted_filter.data() + phase_start,
-             s->buffer.data() + s->left,
+             s->buffer.data() + s->read_pos + s->left,
              dot_length);
     } else {
         const float *const BQ_R__ flt = s->phase_sorted_filter.data() + phase_start;
-        const float *const BQ_R__ buf = s->buffer.data() + s->left + s->current_channel;
+        const float *const BQ_R__ buf = s->buffer.data() + s->read_pos + s->left + s->current_channel;
         for (int i = 0; i < dot_length; ++i) {
             result += flt[i] * buf[i * m_channels];
         }
@@ -676,17 +697,7 @@ BQResampler::reconstruct_one(state *s) const
     s->current_channel = (s->current_channel + 1) % m_channels;
     
     if (s->current_channel == 0) {
-
-        if (pr.drop > 0) {
-            int drop = pr.drop * m_channels;
-            v_move(s->buffer.data(), s->buffer.data() + drop,
-                   int(s->buffer.size()) - drop);
-            for (int i = 1; i <= drop; ++i) {
-                s->buffer[s->buffer.size() - i] = 0.0;
-            }
-            s->fill -= drop;
-        }
-
+        s->read_pos += pr.drop * m_channels;
         s->current_phase = pr.next_phase;
     }
     

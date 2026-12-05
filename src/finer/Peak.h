@@ -126,6 +126,35 @@ public:
             }
         }
 
+        if (!next && nearest) {
+            if (nPeaks == 0) {
+                for (int i = rangeStart; i < n; ++i) {
+                    nearest[i] = static_cast<IdxT>(i);
+                }
+            } else {
+                const uint16_t p0 = m_locations[0];
+                for (int i = rangeStart; i <= p0; ++i) {
+                    nearest[i] = static_cast<IdxT>(p0);
+                }
+                for (int k = 1; k < nPeaks; ++k) {
+                    const uint16_t left = m_locations[k - 1];
+                    const uint16_t right = m_locations[k];
+                    const int leftEnd = (int(left) + int(right) - 1) >> 1;
+                    for (int i = left + 1; i <= leftEnd; ++i) {
+                        nearest[i] = static_cast<IdxT>(left);
+                    }
+                    for (int i = leftEnd + 1; i <= right; ++i) {
+                        nearest[i] = static_cast<IdxT>(right);
+                    }
+                }
+                const uint16_t pLast = m_locations[nPeaks - 1];
+                for (int i = pLast + 1; i < n; ++i) {
+                    nearest[i] = static_cast<IdxT>(pLast);
+                }
+            }
+            return;
+        }
+
         int pp = rangeStart - 1;
         for (int i = rangeStart, j = 0; i < n; ++i) {
             int np = i;

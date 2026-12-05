@@ -112,11 +112,14 @@ private:
         std::vector<phase_rec> phase_info;
         floatbuf phase_sorted_filter;
         floatbuf buffer;
+        int win_size;
+        int read_pos;
         int left;
         int centre;
         int fill;
         state() : initial_phase(0), current_phase(0), current_channel(0),
-                  filter_length(0), left(0), centre(0), fill(0) { }
+                  filter_length(0), win_size(0), read_pos(0),
+                  left(0), centre(0), fill(0) { }
     };
 
     state m_state_a;
