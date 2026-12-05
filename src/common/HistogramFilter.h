@@ -200,7 +200,7 @@ public:
                 v[j - half] = static_cast<T>(mode);
             }
 
-            // Phase 3: steady state [flen .. n - 1]
+            // Phase 3: steady state [flen .. n - 1] (mode is guaranteed >= 0 after Phase 2)
             for (int j = flen; j < n; ++j) {
                 int toDrop = ring[head];
                 --h[toDrop];
@@ -208,13 +208,10 @@ public:
                 ring[head] = val;
                 head = (head + 1 == flen) ? 0 : head + 1;
                 int height = ++h[val];
-                if (mode >= 0 && height >= h[mode]) {
+                if (height >= h[mode]) {
                     if (height > h[mode] || val < mode) {
                         mode = val;
                     }
-                }
-                if (mode < 0) {
-                    mode = computeMode3();
                 }
                 v[j - half] = static_cast<T>(mode);
             }

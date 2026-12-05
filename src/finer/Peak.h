@@ -99,10 +99,11 @@ public:
                     __m256d gtPrev = _mm256_cmp_pd(cur, prev, _CMP_GT_OQ);
                     __m256d geNext = _mm256_cmp_pd(cur, nextv, _CMP_GE_OQ);
                     int mask = _mm256_movemask_pd(_mm256_and_pd(gtPrev, geNext));
-                    while (mask) {
-                        int bit = __builtin_ctz(mask);
-                        m_locations[nPeaks++] = static_cast<uint16_t>(i + bit);
-                        mask &= mask - 1;
+                    // Adjacent bins cannot both be p=1 peaks, so popcount(mask) is 0, 1, or 2
+                    if (mask) {
+                        m_locations[nPeaks] = static_cast<uint16_t>(i + __builtin_ctz(mask));
+                        m_locations[nPeaks + 1] = static_cast<uint16_t>(i + 31 - __builtin_clz(mask));
+                        nPeaks += __builtin_popcount(mask);
                     }
                 }
             }

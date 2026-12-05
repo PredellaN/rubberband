@@ -345,7 +345,23 @@ public:
                 const process_t *const prevOut = m_prevOutPhase[c];
                 const uint16_t *const prevPeaks = m_prevPeaks[c];
                 process_t *const pb = m_peakBase[c];
-                for (int i = lowest; i <= highest; ++i) {
+                int i = lowest;
+#ifdef __AVX2__
+                if (sizeof(process_t) == sizeof(double)) {
+                    const double *dUnl = reinterpret_cast<const double *>(unl);
+                    const double *dPrevOut = reinterpret_cast<const double *>(prevOut);
+                    double *dPb = reinterpret_cast<double *>(pb);
+                    for (; i + 4 <= highest + 1; i += 4) {
+                        __m128i idx16 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(prevPeaks + i));
+                        __m128i idx32 = _mm_cvtepu16_epi32(idx16);
+                        __m256d peakPrev = _mm256_i32gather_pd(dPrevOut, idx32, 8);
+                        __m256d vUnl = _mm256_loadu_pd(dUnl + i);
+                        __m256d vPrev = _mm256_loadu_pd(dPrevOut + i);
+                        _mm256_storeu_pd(dPb + i, _mm256_add_pd(_mm256_sub_pd(vUnl, vPrev), peakPrev));
+                    }
+                }
+#endif
+                for (; i <= highest; ++i) {
                     pb[i] = (unl[i] - prevOut[i]) + prevOut[prevPeaks[i]];
                 }
             }
@@ -392,10 +408,33 @@ public:
                     const int bCl0 = std::max(bandStart, cl0);
                     const int bCl1 = std::min(bandEnd, cl1);
 
-                    for (int i = bandStart; i < bCl0; ++i) {
-                        const int peak = curPeaksC[i];
-                        phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
-                    }
+                    auto lockSpan = [&](int s0, int s1) {
+                        int i = s0;
+#ifdef __AVX2__
+                        if (sizeof(process_t) == sizeof(double)) {
+                            const __m256d vBeta = _mm256_set1_pd(double(beta));
+                            const double *dPb = reinterpret_cast<const double *>(pbC);
+                            const double *dPhC = reinterpret_cast<const double *>(phC);
+                            const double *dPhIn = reinterpret_cast<const double *>(phIn);
+                            double *dPhOut = reinterpret_cast<double *>(phOut);
+                            for (; i + 4 <= s1; i += 4) {
+                                __m128i idx16 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(curPeaksC + i));
+                                __m128i idx32 = _mm_cvtepu16_epi32(idx16);
+                                __m256d vPb = _mm256_i32gather_pd(dPb, idx32, 8);
+                                __m256d vPhPeak = _mm256_i32gather_pd(dPhC, idx32, 8);
+                                __m256d vPhIn = _mm256_loadu_pd(dPhIn + i);
+                                __m256d res = _mm256_fmadd_pd(vBeta, _mm256_sub_pd(vPhIn, vPhPeak), vPb);
+                                _mm256_storeu_pd(dPhOut + i, res);
+                            }
+                        }
+#endif
+                        for (; i < s1; ++i) {
+                            const int peak = curPeaksC[i];
+                            phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
+                        }
+                    };
+
+                    lockSpan(bandStart, std::min(bCl0, bandEnd + 1));
                     for (int i = bCl0; i <= bCl1; ++i) {
                         const int peak = curPeaksC[i];
                         const int other = m_greatestChannel[i];
@@ -417,10 +456,7 @@ public:
                         }
                         phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
                     }
-                    for (int i = std::max(bandStart, bCl1 + 1); i <= bandEnd; ++i) {
-                        const int peak = curPeaksC[i];
-                        phOut[i] = pbC[peak] + beta * (phIn[i] - phC[peak]);
-                    }
+                    lockSpan(std::max(bandStart, bCl1 + 1), bandEnd + 1);
                     bandStart = bandEnd + 1;
                 }
 
