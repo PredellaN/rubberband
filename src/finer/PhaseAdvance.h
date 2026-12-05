@@ -193,6 +193,10 @@ public:
                 if (endBin > highest) endBin = highest;
                 int count = endBin - startBin + 1;
                 if (count < 1) continue;
+                if (count == 1) {
+                    curPeaks[startBin] = static_cast<uint16_t>(startBin);
+                    continue;
+                }
                 m_peakPicker.findNearestAndNextPeaks(mag[c],
                                                      startBin, count,
                                                      band.p, m_currentPeaks[c],
