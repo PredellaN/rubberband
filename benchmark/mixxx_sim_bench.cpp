@@ -66,7 +66,7 @@ double percentile(const std::vector<double> &sorted, double p) {
 int main(int argc, char **argv) {
     if (argc != 7 && argc != 8) {
         std::cerr << "Usage: " << argv[0]
-                  << " <input.f32> <sample_rate> <channels> <tempo_mult> <buffer_frames> <r3|r3-short> [output.wav]\n";
+                  << " <input.f32> <sample_rate> <channels> <tempo_mult> <buffer_frames> <r2|r3|r3-short> [output.wav]\n";
         return 1;
     }
 
@@ -82,17 +82,21 @@ int main(int argc, char **argv) {
     const double pitchScale = 1.0; // keylock
 
     // Mixxx-like real-time configuration:
-    // OptionProcessRealTime | OptionEngineFiner | OptionPitchHighConsistency | OptionChannelsTogether
+    // OptionProcessRealTime | (OptionEngineFaster or OptionEngineFiner) | OptionPitchHighConsistency | OptionChannelsTogether
     RubberBandStretcher::Options options =
         RubberBandStretcher::OptionProcessRealTime |
-        RubberBandStretcher::OptionEngineFiner |
         RubberBandStretcher::OptionPitchHighConsistency |
         RubberBandStretcher::OptionChannelsTogether;
 
-    if (engineArg == "r3-short") {
-        options |= RubberBandStretcher::OptionWindowShort;
-    } else if (engineArg != "r3") {
-        std::cerr << "Invalid engine: " << engineArg << " (expected r3 or r3-short)\n";
+    if (engineArg == "r2") {
+        options |= RubberBandStretcher::OptionEngineFaster;
+    } else if (engineArg == "r3") {
+        options |= RubberBandStretcher::OptionEngineFiner;
+    } else if (engineArg == "r3-short") {
+        options |= RubberBandStretcher::OptionEngineFiner |
+                   RubberBandStretcher::OptionWindowShort;
+    } else {
+        std::cerr << "Invalid engine: " << engineArg << " (expected r2, r3, or r3-short)\n";
         return 1;
     }
 
