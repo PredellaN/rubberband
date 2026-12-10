@@ -114,11 +114,12 @@ private:
         floatbuf buffer;
         int win_size;
         int read_pos;
+        int samples_at_ratio;
         int left;
         int centre;
         int fill;
         state() : initial_phase(0), current_phase(0), current_channel(0),
-                  filter_length(0), win_size(0), read_pos(0),
+                  filter_length(0), win_size(0), read_pos(0), samples_at_ratio(0),
                   left(0), centre(0), fill(0) { }
     };
 
@@ -163,6 +164,7 @@ private:
     
     double reconstruct_one(state *s) const;
     void reconstruct_stereo(state *s, float &outL, float &outR) const;
+    void build_phase_sorted_filter(state *s) const;
 
     BQResampler &operator=(const BQResampler &); // not provided
 };
